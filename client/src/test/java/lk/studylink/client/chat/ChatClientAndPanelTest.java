@@ -6,8 +6,10 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.UnknownHostException;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.BlockingQueue;
@@ -178,6 +180,89 @@ class ChatClientAndPanelTest {
                 SwingUtilities.invokeAndWait(() -> transcript[0] = panel.transcriptText());
                 assertEquals("", transcript[0]);
             } finally {
+                SwingUtilities.invokeAndWait(panel::dispose);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void obsoleteFirstLookupFinishedAfterSecondRoomSubscribedCannotReplaceLatestSubscriptionOrUiState()
+            throws Exception {
+        try (MockChatServer mockServer = MockChatServer.start()) {
+            ChatClient client = new ChatClient("127.0.0.1", mockServer.port());
+            CountDownLatch firstLookupEntered = new CountDownLatch(1);
+            CountDownLatch releaseFirstLookup = new CountDownLatch(1);
+            CountDownLatch firstLookupExited = new CountDownLatch(1);
+            AtomicBoolean isFirstCall = new AtomicBoolean(true);
+
+            client.setHostResolver(host -> {
+                if (isFirstCall.compareAndSet(true, false)) {
+                    firstLookupEntered.countDown();
+                    while (true) {
+                        try {
+                            if (!releaseFirstLookup.await(5, TimeUnit.SECONDS)) {
+                                throw new UnknownHostException("Timed out waiting for first lookup release");
+                            }
+                            break;
+                        } catch (InterruptedException ignored) {
+                        }
+                    }
+                    InetAddress addr = InetAddress.getByName("127.0.0.1");
+                    firstLookupExited.countDown();
+                    return addr;
+                }
+                return InetAddress.getByName("127.0.0.1");
+            });
+
+            ChatPanel[] holder = new ChatPanel[1];
+            SwingUtilities.invokeAndWait(() -> holder[0] = new ChatPanel(client, 2048));
+            ChatPanel panel = holder[0];
+
+            try {
+                RoomDefinition netprog = new RoomDefinition("netprog", "Network Programming");
+                RoomDefinition revision = new RoomDefinition("revision", "Exam Revision");
+                RoomBinding binding1 = new RoomBinding("s-ui", "netprog", 1L);
+                RoomBinding binding2 = new RoomBinding("s-ui", "revision", 2L);
+
+                // Start first room join ("netprog") and hold its DNS lookup
+                panel.joinRoomChat(netprog, binding1);
+                assertTrue(firstLookupEntered.await(3, TimeUnit.SECONDS));
+
+                // Switch to "revision" on EDT while first lookup is still held
+                CountDownLatch followUpEdtRan = new CountDownLatch(1);
+                SwingUtilities.invokeLater(() -> {
+                    panel.setChatEndpoint("127.0.0.1", mockServer.port());
+                    panel.joinRoomChat(revision, binding2);
+                });
+                SwingUtilities.invokeLater(followUpEdtRan::countDown);
+                assertTrue(
+                        followUpEdtRan.await(300, TimeUnit.MILLISECONDS),
+                        "setChatEndpoint and joinRoomChat on EDT must not stall on held DNS lookup"
+                );
+
+                // Second subscription ("revision") can complete even before first lookup is released
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+                while (!panel.isSubscribed() && System.nanoTime() < deadline) {
+                    Thread.sleep(15);
+                }
+                assertTrue(panel.isSubscribed());
+                assertEquals(binding2, client.currentBinding());
+
+                // Release the obsolete first lookup and verify it cannot replace binding2 or restore netprog UI state
+                releaseFirstLookup.countDown();
+                assertTrue(firstLookupExited.await(3, TimeUnit.SECONDS));
+                Thread.sleep(100);
+
+                assertEquals(binding2, client.currentBinding());
+                assertEquals(binding2, panel.activeBinding());
+                SwingUtilities.invokeAndWait(() -> {
+                    assertEquals("Exam Revision (revision)", panel.roomTitleText());
+                    assertEquals("Connected to Exam Revision", panel.statusText());
+                    assertTrue(panel.messageField().isEnabled());
+                });
+            } finally {
+                releaseFirstLookup.countDown();
                 SwingUtilities.invokeAndWait(panel::dispose);
             }
         }

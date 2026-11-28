@@ -1,7 +1,7 @@
 # T04 Live Room Chat Isolation Verification Evidence (`M1 + M5` Run on `feat/rooms-chat-integration` from `dev` Commit `6ec6a5a`)
 
 ### Test Evidence: T04 - Live room chat isolation
-- **Commit SHA:** Starting base `6ec6a5a42f7baf48a9f5dd2cb220f6b527f59f22` (`6ec6a5a` on `origin/dev` — *Merge pull request #17 from AmalViduranga/test/m1-t02-room-lifecycle*) plus uncommitted working-tree changes on branch `feat/rooms-chat-integration` (GitHub Issue #18: `[M1 + M5] Connect room chat to the packaged apps and verify T04`).
+- **Commit SHA:** Starting base `6ec6a5a42f7baf48a9f5dd2cb220f6b527f59f22` (`6ec6a5a` on `origin/dev` — *Merge pull request #17 from AmalViduranga/test/m1-t02-room-lifecycle*), reviewed branch commit `a68893e165680de97b0dadf096a29b5e6b2c03c5` (`a68893e` on `feat/rooms-chat-integration`), plus uncommitted working-tree changes on `feat/rooms-chat-integration` (GitHub Issue #18: `[M1 + M5] Connect room chat to the packaged apps and verify T04`).
 - **Run Classification:** End-to-end `M1 + M5` integration verification run on `feat/rooms-chat-integration` (based on `origin/dev` `6ec6a5a`) over IPv4 loopback (`127.0.0.1:45401` room control + `127.0.0.1:45402` NIO live room chat) using the packaged host server JAR (`server/target/studylink-server.jar`) and three concurrent packaged Swing desktop client windows (`client/target/studylink-client.jar`).
 - **Tester / Owner:** `M1` (Rooms & Session Control) + `M5` (Live Room Chat over Java NIO)
 - **Date:** `2026-11-28`
@@ -36,9 +36,9 @@
   - **Case 3:** `[T04-MSG-3]_Kasun_in_revision_after_switch` sent by **Student B (`Kasun`)** in `revision` is delivered to **Student B (`Kasun`)** and **Student C (`Nimali`)** in `revision`, and is **not** delivered to **Student A (`Amal`)** in `netprog`.
   - Empty/blank messages and messages exceeding `2,048` UTF-8 bytes (including multibyte UTF-8 strings whose character count is `< 2,048` but UTF-8 byte count is `> 2,048`) are rejected cleanly without crashing or delivering invalid frames.
 - **Observed Result & Metrics:**
-  - **Build & Automated Test Suite (`.\mvnw.cmd clean verify`):** `BUILD SUCCESS` — **126 tests run, 0 failures, 0 errors, 0 skipped** (`studylink-shared`: 56, `studylink-server`: 45, `studylink-client`: 25).
+  - **Build & Automated Test Suite (`.\mvnw.cmd clean verify`):** `BUILD SUCCESS` — **129 tests run, 0 failures, 0 errors, 0 skipped** (`studylink-shared`: 56, `studylink-server`: 45, `studylink-client`: 28).
   - **Headless `--check-config` Validation:** Both `studylink-server.jar` and `studylink-client.jar` exited with code `0` and printed `"status":"OK"` with `roomsTcp: 45401`, `chatNioTcp: 45402`, and `maxChatTextBytes: 2048`.
-  - **Live Swing Desktop Window vs. Automated Test Attribution:** All server startup banners, client session IDs, room revisions, `ChatPanel` transcripts, and empty/multibyte boundary rejections in Section 1 were captured directly from the packaged `server/target/studylink-server.jar` and three live packaged `StarterFrame` (`RoomLifecyclePanel` + `ChatPanel`) Swing windows launched from `client/target/studylink-client.jar`. Partial server startup rollback when `port.chat` is occupied, dynamic `HELLO` `chatNioTcp` port handoff, rejected room switch preserving the active chat subscription, and wire-level `BAD_REQUEST` / `TOO_LARGE` / `STALE_BINDING` enforcement in Section 2 were corroborated by the automated JUnit tests (`ServerStarterAndSocketSmokeTest`, `RoomLifecyclePanelTest`, `ChatServerIntegrationTest`, and `ChatClientAndPanelTest`).
+  - **Live Swing Desktop Window vs. Automated Test Attribution:** All server startup banners, client session IDs, room revisions, `ChatPanel` transcripts, and empty/multibyte boundary rejections in Section 1 (both the initial `Amal`/`Kasun`/`Nimali` run and the `Amal`/`Kasun`/`Priya` run where `Priya` sends in `revision` after `Kasun` switches) were captured directly from the packaged `server/target/studylink-server.jar` and three live packaged `StarterFrame` (`RoomLifecyclePanel` + `ChatPanel`) Swing windows launched from `client/target/studylink-client.jar`. Partial server startup rollback when `port.chat` is occupied, dynamic `HELLO` `chatNioTcp` port handoff, rejected room switch preserving the active chat subscription, Swing EDT responsiveness during held chat DNS lookup, chat DNS resolution failure cleanup and recovery, and wire-level `BAD_REQUEST` / `TOO_LARGE` / `STALE_BINDING` enforcement in Section 2 were corroborated by the automated JUnit tests (`ServerStarterAndSocketSmokeTest`, `RoomLifecyclePanelTest`, `ChatServerIntegrationTest`, and `ChatClientAndPanelTest`).
 - **Outcome:** **PASS**
 
 ---
@@ -144,9 +144,61 @@ Before sending `[T04-MSG-1]`, Window A (`Amal` in `netprog`) exercised both inva
 
 ---
 
+### 1.5 Follow-Up Live Packaged Swing Walkthrough (`Amal`, `Kasun`, and `Priya` — `Priya` Sends in `revision` After `Kasun` Switches)
+
+To verify the exact `T04` Case 3 direction from Issue #18 where **Student C (`Priya`)**, already in `revision` (`Revision 1`), sends a unique message after **Student B (`Kasun`)** switches from `netprog` (`Revision 1`) to `revision` (`Revision 2`) and his `revision` subscription is ready:
+
+| Case | Sender & Active Room | Message Label Sent | Expected Recipients | Observed in Window A (`Amal` in `netprog`, `rev 1`) | Observed in Window B (`Kasun`) | Observed in Window C (`Priya` in `revision`, `rev 1`) | Result |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Case 1** | `Amal` in `netprog` (`rev 1`) | `[T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch` | `Amal` (`netprog`), `Kasun` (`netprog`) | **Received:** `[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch` | **Received:** `[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch` (`netprog`, `rev 1`) | **Not received** (`transcript="<EMPTY>"`) | **PASS** |
+| **Case 2** (after `Kasun` switches to `revision`, `rev 2`) | `Amal` in `netprog` (`rev 1`) | `[T04-PRIYA-RUN-MSG-2]_Amal_in_netprog_after_Kasun_switch` | `Amal` (`netprog`) only | **Received:** `[23:38:35] Amal: [T04-PRIYA-RUN-MSG-2]_Amal_in_netprog_after_Kasun_switch` | **Not received** (`transcript="<EMPTY>"` in `revision`, `rev 2`) | **Not received** (`transcript="<EMPTY>"`) | **PASS** |
+| **Case 3** (`Priya`, already in `revision`, sends after `Kasun` switches to `revision`) | `Priya` in `revision` (`rev 1`) | `[T04-PRIYA-TO-KASUN-MSG-3]_Priya_in_revision_after_Kasun_switch` | `Priya` (`revision`), `Kasun` (`revision`) | **Not received** (only `[T04-PRIYA-RUN-MSG-1]` and `[T04-PRIYA-RUN-MSG-2]` present in `netprog`) | **Received:** `[23:38:36] Priya: [T04-PRIYA-TO-KASUN-MSG-3]_Priya_in_revision_after_Kasun_switch` | **Received (Echo):** `[23:38:36] Priya: [T04-PRIYA-TO-KASUN-MSG-3]_Priya_in_revision_after_Kasun_switch` | **PASS** |
+
+#### Student A (`Amal` — `s-462e612e-1416-43cd-97e5-b0c56aebd31e`, `netprog` `Revision 1`)
+```text
+[studylink-client] Opened StudyLink desktop window on Swing EDT using FlatLaf Light (config: config\studylink.example.properties).
+[studylink-client-ui] STEP=AFTER_CONNECT | connectionState="Connected (127.0.0.1:45401)" | session="Amal [s-462e612e-1416-43cd-97e5-b0c56aebd31e]" | activeRoom="None (outside all rooms)" | roomsCount=3 | statusBanner="Connected as 'Amal' (s-462e612e-1416-43cd-97e5-b0c56aebd31e). Loaded 3 study rooms." | ioOffEdt=true | uiOnEdt=true
+[studylink-client-ui] STEP=AFTER_JOIN(netprog) | connectionState="Connected (127.0.0.1:45401)" | session="Amal [s-462e612e-1416-43cd-97e5-b0c56aebd31e]" | activeRoom="Network Programming (netprog) - Revision 1" | roomsCount=3 | statusBanner="Joined room Network Programming (netprog) - Revision 1." | ioOffEdt=true | uiOnEdt=true
+[studylink-chat-ui] STEP=AFTER_CHATSEND([T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch) | roomTitle="Network Programming (netprog)" | chatStatus="Connected" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch"
+[studylink-chat-ui] STEP=CASE1_AMAL | roomTitle="Network Programming (netprog)" | chatStatus="Connected" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch"
+[studylink-chat-ui] STEP=AFTER_CHATSEND([T04-PRIYA-RUN-MSG-2]_Amal_in_netprog_after_Kasun_switch) | roomTitle="Network Programming (netprog)" | chatStatus="Connected" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch || [23:38:35] Amal: [T04-PRIYA-RUN-MSG-2]_Amal_in_netprog_after_Kasun_switch"
+[studylink-chat-ui] STEP=CASE2_AMAL | roomTitle="Network Programming (netprog)" | chatStatus="Connected" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch || [23:38:35] Amal: [T04-PRIYA-RUN-MSG-2]_Amal_in_netprog_after_Kasun_switch"
+[studylink-chat-ui] STEP=CASE3_AMAL_AFTER_PRIYA_SEND | roomTitle="Network Programming (netprog)" | chatStatus="Connected" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch || [23:38:35] Amal: [T04-PRIYA-RUN-MSG-2]_Amal_in_netprog_after_Kasun_switch"
+[studylink-client-ui] STEP=AFTER_DISCONNECT | connectionState="Disconnected" | session="None" | activeRoom="None (outside all rooms)" | roomsCount=0 | statusBanner="Disconnected from server. Display name released; ready to reconnect." | ioOffEdt=true | uiOnEdt=true
+[studylink-client-ui] STEP=AFTER_CLOSE windowDisposed=true
+```
+
+#### Student B (`Kasun` — `s-1eb276ae-608b-406f-aba5-e51da5cf48cb`, `netprog` `Revision 1` -> switches to `revision` `Revision 2`)
+```text
+[studylink-client] Opened StudyLink desktop window on Swing EDT using FlatLaf Light (config: config\studylink.example.properties).
+[studylink-client-ui] STEP=AFTER_CONNECT | connectionState="Connected (127.0.0.1:45401)" | session="Kasun [s-1eb276ae-608b-406f-aba5-e51da5cf48cb]" | activeRoom="None (outside all rooms)" | roomsCount=3 | statusBanner="Connected as 'Kasun' (s-1eb276ae-608b-406f-aba5-e51da5cf48cb). Loaded 3 study rooms." | ioOffEdt=true | uiOnEdt=true
+[studylink-client-ui] STEP=AFTER_JOIN(netprog) | connectionState="Connected (127.0.0.1:45401)" | session="Kasun [s-1eb276ae-608b-406f-aba5-e51da5cf48cb]" | activeRoom="Network Programming (netprog) - Revision 1" | roomsCount=3 | statusBanner="Joined room Network Programming (netprog) - Revision 1." | ioOffEdt=true | uiOnEdt=true
+[studylink-chat-ui] STEP=CASE1_KASUN | roomTitle="Network Programming (netprog)" | chatStatus="Connected to Network Programming" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:32] Amal: [T04-PRIYA-RUN-MSG-1]_Amal_in_netprog_before_Kasun_switch"
+[studylink-client-ui] STEP=AFTER_SWITCH(revision) | connectionState="Connected (127.0.0.1:45401)" | session="Kasun [s-1eb276ae-608b-406f-aba5-e51da5cf48cb]" | activeRoom="Exam Revision (revision) - Revision 2" | roomsCount=3 | statusBanner="Joined room Exam Revision (revision) - Revision 2." | ioOffEdt=true | uiOnEdt=true
+[studylink-chat-ui] STEP=AFTER_SWITCH_READY_KASUN | roomTitle="Exam Revision (revision)" | chatStatus="Connected to Exam Revision" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="<EMPTY>"
+[studylink-chat-ui] STEP=CASE2_KASUN | roomTitle="Exam Revision (revision)" | chatStatus="Connected to Exam Revision" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="<EMPTY>"
+[studylink-chat-ui] STEP=CASE3_KASUN_FROM_PRIYA | roomTitle="Exam Revision (revision)" | chatStatus="Connected to Exam Revision" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:36] Priya: [T04-PRIYA-TO-KASUN-MSG-3]_Priya_in_revision_after_Kasun_switch"
+[studylink-client-ui] STEP=AFTER_DISCONNECT | connectionState="Disconnected" | session="None" | activeRoom="None (outside all rooms)" | roomsCount=0 | statusBanner="Disconnected from server. Display name released; ready to reconnect." | ioOffEdt=true | uiOnEdt=true
+[studylink-client-ui] STEP=AFTER_CLOSE windowDisposed=true
+```
+
+#### Student C (`Priya` — `s-01eb08b5-1ae0-4184-9754-a8ba185a2e7f`, `revision` `Revision 1`)
+```text
+[studylink-client] Opened StudyLink desktop window on Swing EDT using FlatLaf Light (config: config\studylink.example.properties).
+[studylink-client-ui] STEP=AFTER_CONNECT | connectionState="Connected (127.0.0.1:45401)" | session="Priya [s-01eb08b5-1ae0-4184-9754-a8ba185a2e7f]" | activeRoom="None (outside all rooms)" | roomsCount=3 | statusBanner="Connected as 'Priya' (s-01eb08b5-1ae0-4184-9754-a8ba185a2e7f). Loaded 3 study rooms." | ioOffEdt=true | uiOnEdt=true
+[studylink-client-ui] STEP=AFTER_JOIN(revision) | connectionState="Connected (127.0.0.1:45401)" | session="Priya [s-01eb08b5-1ae0-4184-9754-a8ba185a2e7f]" | activeRoom="Exam Revision (revision) - Revision 1" | roomsCount=3 | statusBanner="Joined room Exam Revision (revision) - Revision 1." | ioOffEdt=true | uiOnEdt=true
+[studylink-chat-ui] STEP=CASE1_AND_2_PRIYA_BEFORE_SEND | roomTitle="Exam Revision (revision)" | chatStatus="Connected to Exam Revision" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="<EMPTY>"
+[studylink-chat-ui] STEP=AFTER_CHATSEND([T04-PRIYA-TO-KASUN-MSG-3]_Priya_in_revision_after_Kasun_switch) | roomTitle="Exam Revision (revision)" | chatStatus="Connected" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:36] Priya: [T04-PRIYA-TO-KASUN-MSG-3]_Priya_in_revision_after_Kasun_switch"
+[studylink-chat-ui] STEP=CASE3_PRIYA_ECHO | roomTitle="Exam Revision (revision)" | chatStatus="Connected" | byteCounter="0 / 2048 B" | sendEnabled=false | transcript="[23:38:36] Priya: [T04-PRIYA-TO-KASUN-MSG-3]_Priya_in_revision_after_Kasun_switch"
+[studylink-client-ui] STEP=AFTER_DISCONNECT | connectionState="Disconnected" | session="None" | activeRoom="None (outside all rooms)" | roomsCount=0 | statusBanner="Disconnected from server. Display name released; ready to reconnect." | ioOffEdt=true | uiOnEdt=true
+[studylink-client-ui] STEP=AFTER_CLOSE windowDisposed=true
+```
+
+---
+
 ## 2. Automated JUnit 5 Verification Summary (`.\mvnw.cmd clean verify`)
 
-All `126` automated tests passed on JDK 21 (`BUILD SUCCESS`), including the new `M1 + M5` integration tests and existing `M5` NIO chat suite:
+All `129` automated tests passed on JDK 21 (`BUILD SUCCESS`), including the `M1 + M5` integration tests, Swing EDT DNS-hold responsiveness and chat DNS failure/recovery regression tests, and the `M5` NIO chat suite:
 
 | Module | Test Class | Tests Run | Key `M1 + M5` / `T04` Assertions Verified |
 | :--- | :--- | :---: | :--- |
@@ -154,5 +206,5 @@ All `126` automated tests passed on JDK 21 (`BUILD SUCCESS`), including the new 
 | `studylink-server` | `ServerStarterAndSocketSmokeTest` | 5 | `ServerMain` starts both `RoomControlServer` and `ChatServer` sharing one `RoomSessionRegistry`, reports both listening endpoints, serves `HELLO` + `LIST_ROOMS` + `JOIN` + `SUBSCRIBE` + `CHAT_SEND` + `CHAT_EVENT`, rolls back `roomsPort` and returns exit code `1` when `chatPort` is already occupied, and releases both ports on shutdown for immediate reuse. |
 | `studylink-server` | `ChatServerIntegrationTest` | 7 | Server-side `T04` 3-student room isolation, `STALE_BINDING` push after room switch/leave, wire-level `BAD_REQUEST` for blank text and `TOO_LARGE` for `> 2,048` UTF-8 bytes, `T05` split/multi-frame NIO TCP reads, and `T06` slow-client protection (`> 65,536` B outbound queue). |
 | `studylink-server` | `RoomControlServerTest`, `RoomSessionRegistryTest` | 33 | Room lifecycle (`HELLO`, `LIST_ROOMS`, `JOIN`, `LEAVE`, `PING`, `QUIT`), monotonic revision increments, and `BindingInvalidationListener` notifications to `ChatServer`. |
-| `studylink-client` | `RoomLifecyclePanelTest` | 7 | `RoomLifecyclePanel` + `ChatPanel` integration: `HELLO`-advertised `chatNioTcp` port handoff, automatic `joinRoomChat` on room join/switch, **rejected room switch (`UNKNOWN_ROOM`) leaving the current room chat subscription usable**, `leaveRoomChat()` on room leave/disconnect/reconnect, and non-blocking EDT window disposal. |
-| `studylink-client` | `ChatClientAndPanelTest`, `ClientStarterCliTest`, `RoomClientTest` | 18 | `ChatClient` NIO subscription/send/receive, `ChatPanel` 2,048-byte UTF-8 counter and validation, `DesktopMain` CLI checks, and `RoomClient` heartbeat/expiry lifecycle. |
+| `studylink-client` | `RoomLifecyclePanelTest` | 9 | `RoomLifecyclePanel` + `ChatPanel` integration: `HELLO`-advertised `chatNioTcp` port handoff, automatic `joinRoomChat` on room join/switch, **rejected room switch (`UNKNOWN_ROOM`) leaving the current room chat subscription usable**, **room switch during held chat hostname lookup not stalling the Swing EDT (`edtProbeElapsedMs=0`, `totalSwitchAndEdtMs=2`) and subscribing the latest room**, **chat hostname resolution failure closing opened `SocketChannel`/`Selector` resources, showing a readable error while keeping room control usable, and recovering on a subsequent valid subscription**, `leaveRoomChat()` on room leave/disconnect/reconnect, and non-blocking EDT window disposal. |
+| `studylink-client` | `ChatClientAndPanelTest`, `ClientStarterCliTest`, `RoomClientTest` | 19 | `ChatClient` NIO subscription/send/receive, **obsolete first DNS lookup completing after second room is subscribed never replacing the latest subscription or restoring old UI state**, `ChatPanel` 2,048-byte UTF-8 counter and validation, `DesktopMain` CLI checks, and `RoomClient` heartbeat/expiry lifecycle. |

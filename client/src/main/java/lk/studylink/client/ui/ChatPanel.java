@@ -44,8 +44,10 @@ public final class ChatPanel extends JPanel {
 
     private final ChatClient chatClient;
     private final int maxChatTextBytes;
-    private final ExecutorService workerExecutor;
+    private final ExecutorService subscriptionExecutor;
+    private final ExecutorService sendExecutor;
     private final AtomicLong activeUiGeneration = new AtomicLong(0L);
+    private final AtomicLong workerThreadSequence = new AtomicLong(0L);
     private final AtomicBoolean disposed = new AtomicBoolean(false);
 
     private final JLabel roomTitleLabel = new JLabel("No room joined");
@@ -77,8 +79,16 @@ public final class ChatPanel extends JPanel {
             throw new IllegalArgumentException("maxChatTextBytes must be >= 1");
         }
         this.maxChatTextBytes = maxChatTextBytes;
-        this.workerExecutor = Executors.newSingleThreadExecutor(runnable -> {
-            Thread t = new Thread(runnable, "studylink-chat-ui-worker");
+        this.subscriptionExecutor = Executors.newCachedThreadPool(runnable -> {
+            Thread t = new Thread(
+                    runnable,
+                    "studylink-chat-ui-sub-" + workerThreadSequence.incrementAndGet()
+            );
+            t.setDaemon(true);
+            return t;
+        });
+        this.sendExecutor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread t = new Thread(runnable, "studylink-chat-ui-send");
             t.setDaemon(true);
             return t;
         });
@@ -108,6 +118,7 @@ public final class ChatPanel extends JPanel {
         }
 
         long generation = activeUiGeneration.incrementAndGet();
+        long attemptId = chatClient.reserveSubscriptionGeneration();
         this.activeBinding = binding;
         this.subscribed = false;
 
@@ -122,51 +133,59 @@ public final class ChatPanel extends JPanel {
         });
 
         try {
-            workerExecutor.execute(() -> {
+            subscriptionExecutor.execute(() -> {
                 if (disposed.get() || activeUiGeneration.get() != generation) {
+                    chatClient.unsubscribeIfAtMost(attemptId);
                     return;
                 }
                 try {
-                    chatClient.subscribe(binding, new ChatListener() {
-                        @Override
-                        public void onChatEvent(ChatEvent event) {
-                            runOnEdt(() -> {
-                                if (!disposed.get()
-                                        && activeUiGeneration.get() == generation
-                                        && binding.equals(activeBinding)
-                                        && binding.roomId().equals(event.roomId())) {
-                                    appendChatEventOnEdt(event);
+                    chatClient.subscribe(
+                            attemptId,
+                            binding,
+                            new ChatListener() {
+                                @Override
+                                public void onChatEvent(ChatEvent event) {
+                                    runOnEdt(() -> {
+                                        if (!disposed.get()
+                                                && activeUiGeneration.get() == generation
+                                                && binding.equals(activeBinding)
+                                                && binding.roomId().equals(event.roomId())) {
+                                            appendChatEventOnEdt(event);
+                                        }
+                                    });
                                 }
-                            });
-                        }
 
-                        @Override
-                        public void onDisconnected(String reason) {
-                            runOnEdt(() -> {
-                                if (!disposed.get()
-                                        && activeUiGeneration.get() == generation
-                                        && binding.equals(activeBinding)) {
-                                    subscribed = false;
-                                    updateControlsEnabled(false);
-                                    setStatus("Disconnected: " + reason, ERROR_STATUS_COLOR);
+                                @Override
+                                public void onDisconnected(String reason) {
+                                    runOnEdt(() -> {
+                                        if (!disposed.get()
+                                                && activeUiGeneration.get() == generation
+                                                && binding.equals(activeBinding)) {
+                                            subscribed = false;
+                                            updateControlsEnabled(false);
+                                            setStatus("Disconnected: " + reason, ERROR_STATUS_COLOR);
+                                        }
+                                    });
                                 }
-                            });
-                        }
 
-                        @Override
-                        public void onError(String errorCode, String message) {
-                            runOnEdt(() -> {
-                                if (!disposed.get()
-                                        && activeUiGeneration.get() == generation
-                                        && binding.equals(activeBinding)) {
-                                    setStatus("Chat error (" + errorCode + "): " + message, ERROR_STATUS_COLOR);
+                                @Override
+                                public void onError(String errorCode, String message) {
+                                    runOnEdt(() -> {
+                                        if (!disposed.get()
+                                                && activeUiGeneration.get() == generation
+                                                && binding.equals(activeBinding)) {
+                                            setStatus("Chat error (" + errorCode + "): " + message, ERROR_STATUS_COLOR);
+                                        }
+                                    });
                                 }
-                            });
-                        }
-                    });
+                            },
+                            () -> disposed.get()
+                                    || activeUiGeneration.get() != generation
+                                    || !binding.equals(activeBinding)
+                    );
 
                     if (disposed.get() || activeUiGeneration.get() != generation) {
-                        chatClient.unsubscribe();
+                        chatClient.unsubscribeIfAtMost(attemptId);
                         return;
                     }
 
@@ -181,6 +200,9 @@ public final class ChatPanel extends JPanel {
                         }
                     });
                 } catch (ChatException e) {
+                    if ("SUPERSEDED".equals(e.errorCode())) {
+                        return;
+                    }
                     runOnEdt(() -> {
                         if (!disposed.get()
                                 && activeUiGeneration.get() == generation
@@ -188,6 +210,20 @@ public final class ChatPanel extends JPanel {
                             subscribed = false;
                             updateControlsEnabled(false);
                             setStatus("Failed to subscribe (" + e.errorCode() + "): " + e.getMessage(),
+                                    ERROR_STATUS_COLOR);
+                        }
+                    });
+                } catch (RuntimeException e) {
+                    runOnEdt(() -> {
+                        if (!disposed.get()
+                                && activeUiGeneration.get() == generation
+                                && binding.equals(activeBinding)) {
+                            subscribed = false;
+                            updateControlsEnabled(false);
+                            String detail = (e.getMessage() != null && !e.getMessage().isBlank())
+                                    ? e.getMessage()
+                                    : e.getClass().getSimpleName();
+                            setStatus("Failed to subscribe (CONNECTION_FAILED): " + detail,
                                     ERROR_STATUS_COLOR);
                         }
                     });
@@ -203,6 +239,7 @@ public final class ChatPanel extends JPanel {
      */
     public void leaveRoomChat() {
         long generation = activeUiGeneration.incrementAndGet();
+        long attemptId = chatClient.reserveSubscriptionGeneration();
         this.activeBinding = null;
         this.subscribed = false;
 
@@ -221,9 +258,9 @@ public final class ChatPanel extends JPanel {
             return;
         }
         try {
-            workerExecutor.execute(() -> {
-                if (!disposed.get() && activeUiGeneration.get() == generation) {
-                    chatClient.unsubscribe();
+            subscriptionExecutor.execute(() -> {
+                if (!disposed.get()) {
+                    chatClient.unsubscribeIfAtMost(attemptId);
                 }
             });
         } catch (RuntimeException ignoredAfterShutdown) {
@@ -259,7 +296,7 @@ public final class ChatPanel extends JPanel {
 
         sendButton.setEnabled(false);
         try {
-            workerExecutor.execute(() -> {
+            sendExecutor.execute(() -> {
                 if (disposed.get() || activeUiGeneration.get() != generation) {
                     return;
                 }
@@ -364,6 +401,7 @@ public final class ChatPanel extends JPanel {
             return;
         }
         activeUiGeneration.incrementAndGet();
+        chatClient.reserveSubscriptionGeneration();
         subscribed = false;
         activeBinding = null;
         runOnEdt(() -> {
@@ -378,7 +416,8 @@ public final class ChatPanel extends JPanel {
             try {
                 chatClient.close();
             } finally {
-                workerExecutor.shutdown();
+                subscriptionExecutor.shutdown();
+                sendExecutor.shutdown();
             }
         }, "studylink-chat-ui-cleanup");
         cleanupThread.setDaemon(false);
