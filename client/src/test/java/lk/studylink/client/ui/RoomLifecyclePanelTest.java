@@ -18,10 +18,12 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.SwingUtilities;
 import lk.studylink.client.rooms.RoomClient;
+import lk.studylink.server.chat.ChatServer;
 import lk.studylink.server.rooms.RoomControlServer;
 import lk.studylink.server.rooms.RoomSessionRegistry;
 import lk.studylink.shared.config.StudyLinkConfig;
@@ -573,6 +575,650 @@ class RoomLifecyclePanelTest {
                 }
             }
         }
+    }
+
+    @Test
+    @Timeout(value = 20, unit = TimeUnit.SECONDS)
+    void roomAndChatPanelsCoordinateHelloPortHandoffJoinSwitchRejectedSwitchLeaveDisconnectReconnectAndDispose()
+            throws Exception {
+        StudyLinkConfig clientInitialConfig = StudyLinkConfig.srsDefaults();
+        RoomSessionRegistry registry = new RoomSessionRegistry(clientInitialConfig);
+
+        try (ChatServer chatServer = new ChatServer("127.0.0.1", 0, clientInitialConfig, registry)) {
+            chatServer.start();
+            int actualChatPort = chatServer.boundPort();
+            assertNotEquals(
+                    clientInitialConfig.chatPort(),
+                    actualChatPort,
+                    "Ephemeral ChatServer port must differ from default 45402 so HELLO port handoff is exercised"
+            );
+
+            StudyLinkConfig serverConfig = configWithChatPort(clientInitialConfig, actualChatPort);
+            try (RoomControlServer roomServer = new RoomControlServer("127.0.0.1", 0, serverConfig, registry)) {
+                roomServer.start();
+
+                AtomicReference<ChatPanel> amalChatRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> amalRoomRef = new AtomicReference<>();
+                AtomicReference<ChatPanel> kasunChatRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> kasunRoomRef = new AtomicReference<>();
+
+                SwingUtilities.invokeAndWait(() -> {
+                    ChatPanel amalChat = new ChatPanel(clientInitialConfig);
+                    RoomLifecyclePanel amalRoom = new RoomLifecyclePanel(
+                            clientInitialConfig,
+                            new RoomClient(clientInitialConfig),
+                            amalChat
+                    );
+                    amalRoom.hostField().setText("127.0.0.1");
+                    amalRoom.portField().setText(Integer.toString(roomServer.boundPort()));
+                    amalRoom.displayNameField().setText("Amal");
+                    amalChatRef.set(amalChat);
+                    amalRoomRef.set(amalRoom);
+
+                    ChatPanel kasunChat = new ChatPanel(clientInitialConfig);
+                    RoomLifecyclePanel kasunRoom = new RoomLifecyclePanel(
+                            clientInitialConfig,
+                            new RoomClient(clientInitialConfig),
+                            kasunChat
+                    );
+                    kasunRoom.hostField().setText("127.0.0.1");
+                    kasunRoom.portField().setText(Integer.toString(roomServer.boundPort()));
+                    kasunRoom.displayNameField().setText("Kasun");
+                    kasunChatRef.set(kasunChat);
+                    kasunRoomRef.set(kasunRoom);
+                });
+
+                ChatPanel amalChat = amalChatRef.get();
+                RoomLifecyclePanel amalRoom = amalRoomRef.get();
+                ChatPanel kasunChat = kasunChatRef.get();
+                RoomLifecyclePanel kasunRoom = kasunRoomRef.get();
+
+                try {
+                    // 1. Connect both panels: HELLO must update each ChatClient's endpoint to actualChatPort
+                    SessionInfo amalSession1 = amalRoom.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+                    SessionInfo kasunSession1 = kasunRoom.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(actualChatPort, amalChat.chatClient().port());
+                    assertEquals(actualChatPort, kasunChat.chatClient().port());
+                    assertFalse(amalChat.isSubscribed());
+                    assertFalse(kasunChat.isSubscribed());
+
+                    // 2. Both join "netprog" (rev 1) -> ChatPanels automatically subscribe and receive messages
+                    RoomBinding amalNetprog =
+                            amalRoom.joinRoomAsync("netprog").get(5, TimeUnit.SECONDS).orElseThrow();
+                    RoomBinding kasunNetprog =
+                            kasunRoom.joinRoomAsync("netprog").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(amalSession1.sessionId(), "netprog", 1L), amalNetprog);
+                    assertEquals(new RoomBinding(kasunSession1.sessionId(), "netprog", 1L), kasunNetprog);
+                    assertTrue(awaitCondition(amalChat::isSubscribed, 3_000));
+                    assertTrue(awaitCondition(kasunChat::isSubscribed, 3_000));
+
+                    sendChatOnEdt(amalChat, "msg1-before-rejected-switch");
+                    assertTrue(awaitTranscriptContains(amalChat, "Amal: msg1-before-rejected-switch", 3_000));
+                    assertTrue(awaitTranscriptContains(kasunChat, "Amal: msg1-before-rejected-switch", 3_000));
+
+                    // 3. Rejected switch to "unknown-room" must leave Amal's existing "netprog" chat subscription usable
+                    Optional<RoomBinding> afterRejected =
+                            amalRoom.joinRoomAsync("unknown-room").get(5, TimeUnit.SECONDS);
+                    assertEquals(Optional.of(amalNetprog), afterRejected);
+                    assertTrue(amalChat.isSubscribed(), "Rejected room switch must not unsubscribe active room chat");
+                    assertEquals(amalNetprog, amalChat.activeBinding());
+
+                    sendChatOnEdt(amalChat, "msg2-after-rejected-switch");
+                    assertTrue(awaitTranscriptContains(amalChat, "Amal: msg2-after-rejected-switch", 3_000));
+                    assertTrue(awaitTranscriptContains(kasunChat, "Amal: msg2-after-rejected-switch", 3_000));
+
+                    // 4. Kasun switches to "revision" (rev 2) -> clears netprog transcript and isolates rooms
+                    RoomBinding kasunRevision =
+                            kasunRoom.joinRoomAsync("revision").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(kasunSession1.sessionId(), "revision", 2L), kasunRevision);
+                    assertTrue(awaitCondition(
+                            () -> kasunChat.isSubscribed()
+                                    && kasunRevision.equals(kasunChat.activeBinding()),
+                            3_000
+                    ));
+                    SwingUtilities.invokeAndWait(
+                            () -> assertEquals("", kasunChat.transcriptText(), "Room switch must clear prior transcript")
+                    );
+
+                    sendChatOnEdt(amalChat, "msg3-only-netprog");
+                    assertTrue(awaitTranscriptContains(amalChat, "Amal: msg3-only-netprog", 3_000));
+                    sendChatOnEdt(kasunChat, "msg4-only-revision");
+                    assertTrue(awaitTranscriptContains(kasunChat, "Kasun: msg4-only-revision", 3_000));
+
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertFalse(
+                                kasunChat.transcriptText().contains("msg3-only-netprog"),
+                                "Kasun in revision must not receive netprog messages after switch"
+                        );
+                        assertFalse(
+                                amalChat.transcriptText().contains("msg4-only-revision"),
+                                "Amal in netprog must not receive revision messages"
+                        );
+                    });
+
+                    // 5. Amal leaves room -> ChatPanel unsubscribes and disables controls
+                    assertEquals(
+                            Optional.of("netprog"),
+                            amalRoom.leaveRoomAsync().get(5, TimeUnit.SECONDS)
+                    );
+                    assertTrue(awaitCondition(() -> !amalChat.isSubscribed(), 3_000));
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertEquals(null, amalChat.activeBinding());
+                        assertFalse(amalChat.sendButton().isEnabled());
+                    });
+
+                    // 6. Amal disconnects, reconnects, and joins "revision" -> ChatPanel re-subscribes and chats with Kasun
+                    amalRoom.disconnectAsync().get(5, TimeUnit.SECONDS);
+                    assertFalse(amalChat.isSubscribed());
+
+                    SessionInfo amalSession2 = amalRoom.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertNotEquals(amalSession1.sessionId(), amalSession2.sessionId());
+                    RoomBinding amalRevision =
+                            amalRoom.joinRoomAsync("revision").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertTrue(awaitCondition(
+                            () -> amalChat.isSubscribed()
+                                    && amalRevision.equals(amalChat.activeBinding()),
+                            3_000
+                    ));
+
+                    sendChatOnEdt(amalChat, "msg5-reconnected-in-revision");
+                    assertTrue(awaitTranscriptContains(amalChat, "Amal: msg5-reconnected-in-revision", 3_000));
+                    assertTrue(awaitTranscriptContains(kasunChat, "Amal: msg5-reconnected-in-revision", 3_000));
+                } finally {
+                    amalRoom.dispose();
+                    kasunRoom.dispose();
+                    assertTrue(awaitCondition(() -> !amalChat.isSubscribed() && !kasunChat.isSubscribed(), 3_000));
+                }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    void switchingRoomsDuringPendingChatHostnameLookupDoesNotStallEdtAndSubscribesLatestRoom()
+            throws Exception {
+        StudyLinkConfig baseConfig = StudyLinkConfig.srsDefaults();
+        RoomSessionRegistry registry = new RoomSessionRegistry(baseConfig);
+
+        try (ChatServer chatServer = new ChatServer("127.0.0.1", 0, baseConfig, registry)) {
+            chatServer.start();
+            StudyLinkConfig serverConfig = configWithChatPort(baseConfig, chatServer.boundPort());
+
+            try (RoomControlServer roomServer = new RoomControlServer("127.0.0.1", 0, serverConfig, registry)) {
+                roomServer.start();
+
+                CountDownLatch firstLookupStarted = new CountDownLatch(1);
+                CountDownLatch releaseFirstLookup = new CountDownLatch(1);
+                CountDownLatch firstLookupReturned = new CountDownLatch(1);
+                AtomicLong lookupCallCount = new AtomicLong(0L);
+
+                AtomicReference<ChatPanel> chatPanelRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> roomPanelRef = new AtomicReference<>();
+
+                SwingUtilities.invokeAndWait(() -> {
+                    ChatPanel chatPanel = new ChatPanel(serverConfig);
+                    RoomLifecyclePanel roomPanel = new RoomLifecyclePanel(
+                            serverConfig,
+                            new RoomClient(serverConfig),
+                            chatPanel
+                    );
+                    roomPanel.hostField().setText("127.0.0.1");
+                    roomPanel.portField().setText(Integer.toString(roomServer.boundPort()));
+                    roomPanel.displayNameField().setText("Amal");
+                    chatPanelRef.set(chatPanel);
+                    roomPanelRef.set(roomPanel);
+                });
+
+                ChatPanel chatPanel = chatPanelRef.get();
+                RoomLifecyclePanel roomPanel = roomPanelRef.get();
+
+                chatPanel.chatClient().setHostResolver(host -> {
+                    long callIndex = lookupCallCount.incrementAndGet();
+                    if (callIndex == 1L) {
+                        firstLookupStarted.countDown();
+                        while (true) {
+                            try {
+                                if (!releaseFirstLookup.await(5, TimeUnit.SECONDS)) {
+                                    throw new IOException("Timed out waiting to release first chat hostname lookup");
+                                }
+                                break;
+                            } catch (InterruptedException ignored) {
+                                // Wait deterministically until test releases first lookup
+                            }
+                        }
+                        InetAddress resolved = InetAddress.getByName("127.0.0.1");
+                        firstLookupReturned.countDown();
+                        return resolved;
+                    }
+                    // Hold subsequent lookup on the same latch so both are pending while we verify EDT responsiveness
+                    while (true) {
+                        try {
+                            if (!releaseFirstLookup.await(5, TimeUnit.SECONDS)) {
+                                throw new IOException("Timed out waiting to release chat hostname lookup");
+                            }
+                            break;
+                        } catch (InterruptedException ignored) {
+                        }
+                    }
+                    return InetAddress.getByName("127.0.0.1");
+                });
+
+                try {
+                    SessionInfo session = roomPanel.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+
+                    // 1. Join "netprog" (rev 1): chat subscription attempt 1 enters hostResolver and blocks
+                    RoomBinding netprogBinding =
+                            roomPanel.joinRoomAsync("netprog").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(session.sessionId(), "netprog", 1L), netprogBinding);
+                    assertTrue(
+                            firstLookupStarted.await(3, TimeUnit.SECONDS),
+                            "First chat subscription must enter hostname resolution"
+                    );
+
+                    // 2. While the first chat hostname lookup is still held, switch to "revision" (rev 2)
+                    long switchStartNanos = System.nanoTime();
+                    RoomBinding revisionBinding =
+                            roomPanel.joinRoomAsync("revision").get(3, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(session.sessionId(), "revision", 2L), revisionBinding);
+
+                    // Prove a follow-up Swing EDT event runs promptly BEFORE releasing the held chat lookup
+                    CountDownLatch followUpEdtRan = new CountDownLatch(1);
+                    AtomicLong edtProbeElapsedMs = new AtomicLong(-1L);
+                    long probeStartNanos = System.nanoTime();
+                    SwingUtilities.invokeLater(() -> {
+                        edtProbeElapsedMs.set(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - probeStartNanos));
+                        followUpEdtRan.countDown();
+                    });
+
+                    assertTrue(
+                            followUpEdtRan.await(300, TimeUnit.MILLISECONDS),
+                            "Follow-up EDT event must run promptly while first chat hostname lookup is held"
+                    );
+                    long totalSwitchAndEdtMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - switchStartNanos);
+                    assertEquals(
+                            1L,
+                            releaseFirstLookup.getCount(),
+                            "First chat hostname lookup must still be held when follow-up EDT event runs"
+                    );
+                    System.out.printf(
+                            "[M1+M5 Chat DNS-Hold EDT Observation] edtProbeElapsedMs=%d, totalSwitchAndEdtMs=%d%n",
+                            edtProbeElapsedMs.get(),
+                            totalSwitchAndEdtMs
+                    );
+
+                    // 3. Now release the held chat lookup and verify "revision" (rev 2) gets the active subscription
+                    releaseFirstLookup.countDown();
+                    assertTrue(firstLookupReturned.await(3, TimeUnit.SECONDS));
+
+                    assertTrue(
+                            awaitCondition(
+                                    () -> chatPanel.isSubscribed()
+                                            && revisionBinding.equals(chatPanel.activeBinding())
+                                            && revisionBinding.equals(chatPanel.chatClient().currentBinding()),
+                                    3_000
+                            ),
+                            "Latest room ('revision', rev 2) must own the chat subscription after lookup release"
+                    );
+
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertEquals("Exam Revision (revision)", chatPanel.roomTitleText());
+                        assertEquals("Connected to Exam Revision", chatPanel.statusText());
+                        assertTrue(chatPanel.messageField().isEnabled());
+                    });
+
+                    sendChatOnEdt(chatPanel, "latest-room-revision-message");
+                    assertTrue(awaitTranscriptContains(chatPanel, "Amal: latest-room-revision-message", 3_000));
+                } finally {
+                    releaseFirstLookup.countDown();
+                    roomPanel.dispose();
+                }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    void chatHostnameResolutionFailureClosesAttemptResourcesShowsReadableErrorKeepsRoomControlUsableAndAllowsRecovery()
+            throws Exception {
+        StudyLinkConfig baseConfig = StudyLinkConfig.srsDefaults();
+        RoomSessionRegistry registry = new RoomSessionRegistry(baseConfig);
+
+        try (ChatServer chatServer = new ChatServer("127.0.0.1", 0, baseConfig, registry)) {
+            chatServer.start();
+            StudyLinkConfig serverConfig = configWithChatPort(baseConfig, chatServer.boundPort());
+
+            try (RoomControlServer roomServer = new RoomControlServer("127.0.0.1", 0, serverConfig, registry)) {
+                roomServer.start();
+
+                AtomicReference<ChatPanel> chatPanelRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> roomPanelRef = new AtomicReference<>();
+
+                SwingUtilities.invokeAndWait(() -> {
+                    ChatPanel chatPanel = new ChatPanel(serverConfig);
+                    RoomLifecyclePanel roomPanel = new RoomLifecyclePanel(
+                            serverConfig,
+                            new RoomClient(serverConfig),
+                            chatPanel
+                    );
+                    roomPanel.hostField().setText("127.0.0.1");
+                    roomPanel.portField().setText(Integer.toString(roomServer.boundPort()));
+                    roomPanel.displayNameField().setText("Amal");
+                    chatPanelRef.set(chatPanel);
+                    roomPanelRef.set(roomPanel);
+                });
+
+                ChatPanel chatPanel = chatPanelRef.get();
+                RoomLifecyclePanel roomPanel = roomPanelRef.get();
+
+                // Fail chat hostname lookup by returning null (produces an unresolved InetSocketAddress for SocketChannel.connect)
+                AtomicBoolean failChatLookup = new AtomicBoolean(true);
+                chatPanel.chatClient().setHostResolver(host -> {
+                    if (failChatLookup.get()) {
+                        return null;
+                    }
+                    return InetAddress.getByName("127.0.0.1");
+                });
+
+                try {
+                    SessionInfo session = roomPanel.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+
+                    // 1. Join "netprog" while chat hostname lookup fails
+                    RoomBinding netprogBinding =
+                            roomPanel.joinRoomAsync("netprog").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(session.sessionId(), "netprog", 1L), netprogBinding);
+
+                    // Wait for ChatPanel to transition from "Connecting..." to readable error state
+                    assertTrue(
+                            awaitCondition(
+                                    () -> {
+                                        AtomicReference<String> status = new AtomicReference<>("");
+                                        try {
+                                            SwingUtilities.invokeAndWait(() -> status.set(chatPanel.statusText()));
+                                        } catch (Exception ignored) {
+                                        }
+                                        return status.get().startsWith("Failed to subscribe (CONNECTION_FAILED):");
+                                    },
+                                    3_000
+                            ),
+                            "ChatPanel must report a readable CONNECTION_FAILED status instead of staying at Connecting"
+                    );
+
+                    assertTrue(
+                            chatPanel.chatClient().lastFailedAttemptResourcesClosed(),
+                            "SocketChannel and Selector opened for the failed attempt must be closed"
+                    );
+                    assertEquals(0, chatPanel.chatClient().pendingAttemptCount());
+                    assertFalse(chatPanel.isSubscribed());
+                    assertFalse(chatPanel.chatClient().isConnected());
+
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertTrue(
+                                chatPanel.statusText().contains("Unable to resolve chat host"),
+                                "Expected readable hostname resolution error, got: " + chatPanel.statusText()
+                        );
+                        chatPanel.messageField().setText("attempt-while-unsubscribed");
+                        assertFalse(chatPanel.sendButton().isEnabled(), "Send button must remain disabled on failure");
+                        assertFalse(chatPanel.messageField().isEnabled(), "Message field must remain disabled on failure");
+                    });
+
+                    // 2. Room-control session must remain connected and usable after chat lookup failure
+                    List<RoomDefinition> refreshedRooms =
+                            roomPanel.refreshRoomsAsync().get(5, TimeUnit.SECONDS);
+                    assertEquals(3, refreshedRooms.size());
+                    assertTrue(roomPanel.isConnectedInUi());
+
+                    // 3. Restore valid chat hostname resolution and verify a subsequent subscription succeeds
+                    failChatLookup.set(false);
+                    RoomBinding revisionBinding =
+                            roomPanel.joinRoomAsync("revision").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(session.sessionId(), "revision", 2L), revisionBinding);
+
+                    assertTrue(
+                            awaitCondition(
+                                    () -> chatPanel.isSubscribed()
+                                            && revisionBinding.equals(chatPanel.activeBinding()),
+                                    3_000
+                            ),
+                            "Subsequent valid chat subscription must succeed after earlier DNS failure"
+                    );
+
+                    SwingUtilities.invokeAndWait(() -> {
+                        assertEquals("Exam Revision (revision)", chatPanel.roomTitleText());
+                        assertEquals("Connected to Exam Revision", chatPanel.statusText());
+                        assertTrue(chatPanel.messageField().isEnabled());
+                        chatPanel.messageField().setText("ready-to-send");
+                        assertTrue(chatPanel.sendButton().isEnabled());
+                    });
+
+                    sendChatOnEdt(chatPanel, "recovered-chat-after-dns-failure");
+                    assertTrue(awaitTranscriptContains(chatPanel, "Amal: recovered-chat-after-dns-failure", 3_000));
+                } finally {
+                    roomPanel.dispose();
+                }
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    void clickingSendInNetprogPausedBeforeTransportSelectAndReleasedAfterSwitchToRevisionNeverLeaksToRevision()
+            throws Exception {
+        StudyLinkConfig baseConfig = StudyLinkConfig.srsDefaults();
+        RoomSessionRegistry registry = new RoomSessionRegistry(baseConfig);
+
+        try (ChatServer chatServer = new ChatServer("127.0.0.1", 0, baseConfig, registry)) {
+            chatServer.start();
+            StudyLinkConfig serverConfig = configWithChatPort(baseConfig, chatServer.boundPort());
+
+            try (RoomControlServer roomServer = new RoomControlServer("127.0.0.1", 0, serverConfig, registry)) {
+                roomServer.start();
+
+                AtomicReference<ChatPanel> amalChatRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> amalRoomRef = new AtomicReference<>();
+                AtomicReference<ChatPanel> priyaChatRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> priyaRoomRef = new AtomicReference<>();
+
+                SwingUtilities.invokeAndWait(() -> {
+                    ChatPanel amalChat = new ChatPanel(serverConfig);
+                    RoomLifecyclePanel amalRoom = new RoomLifecyclePanel(
+                            serverConfig,
+                            new RoomClient(serverConfig),
+                            amalChat
+                    );
+                    amalRoom.hostField().setText("127.0.0.1");
+                    amalRoom.portField().setText(Integer.toString(roomServer.boundPort()));
+                    amalRoom.displayNameField().setText("Amal");
+                    amalChatRef.set(amalChat);
+                    amalRoomRef.set(amalRoom);
+
+                    ChatPanel priyaChat = new ChatPanel(serverConfig);
+                    RoomLifecyclePanel priyaRoom = new RoomLifecyclePanel(
+                            serverConfig,
+                            new RoomClient(serverConfig),
+                            priyaChat
+                    );
+                    priyaRoom.hostField().setText("127.0.0.1");
+                    priyaRoom.portField().setText(Integer.toString(roomServer.boundPort()));
+                    priyaRoom.displayNameField().setText("Priya");
+                    priyaChatRef.set(priyaChat);
+                    priyaRoomRef.set(priyaRoom);
+                });
+
+                ChatPanel amalChat = amalChatRef.get();
+                RoomLifecyclePanel amalRoom = amalRoomRef.get();
+                ChatPanel priyaChat = priyaChatRef.get();
+                RoomLifecyclePanel priyaRoom = priyaRoomRef.get();
+
+                CountDownLatch sendWorkerPausedBeforeTransport = new CountDownLatch(1);
+                CountDownLatch releasePausedSendWorker = new CountDownLatch(1);
+                CountDownLatch pausedSendWorkerResumed = new CountDownLatch(1);
+
+                try {
+                    SessionInfo amalSession = amalRoom.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+                    SessionInfo priyaSession = priyaRoom.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+
+                    // 1. Amal joins "netprog" (rev 1); Priya joins "revision" (rev 1) as the revision observer
+                    RoomBinding amalNetprog =
+                            amalRoom.joinRoomAsync("netprog").get(5, TimeUnit.SECONDS).orElseThrow();
+                    RoomBinding priyaRevision =
+                            priyaRoom.joinRoomAsync("revision").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(amalSession.sessionId(), "netprog", 1L), amalNetprog);
+                    assertEquals(new RoomBinding(priyaSession.sessionId(), "revision", 1L), priyaRevision);
+                    assertTrue(awaitCondition(amalChat::isSubscribed, 3_000));
+                    assertTrue(awaitCondition(priyaChat::isSubscribed, 3_000));
+
+                    // 2. Install deterministic hook pausing Amal's send worker right before it selects the transport
+                    AtomicBoolean pauseFirstSend = new AtomicBoolean(true);
+                    amalChat.chatClient().setBeforeSelectSendTransportTestHook(() -> {
+                        if (pauseFirstSend.compareAndSet(true, false)) {
+                            sendWorkerPausedBeforeTransport.countDown();
+                            while (true) {
+                                try {
+                                    if (!releasePausedSendWorker.await(5, TimeUnit.SECONDS)) {
+                                        throw new IllegalStateException("Timed out waiting to release paused send worker");
+                                    }
+                                    break;
+                                } catch (InterruptedException ignored) {
+                                }
+                            }
+                            pausedSendWorkerResumed.countDown();
+                        }
+                    });
+
+                    // Click Send in "netprog" and wait until the send worker is paused before transport selection
+                    String staleNetprogText = "stale-netprog-text-must-not-leak-to-revision";
+                    sendChatOnEdt(amalChat, staleNetprogText);
+                    assertTrue(
+                            sendWorkerPausedBeforeTransport.await(3, TimeUnit.SECONDS),
+                            "Send worker must pause before selecting transport"
+                    );
+
+                    // 3. Switch Amal from "netprog" (rev 1) to "revision" (rev 2) and wait for new subscription
+                    RoomBinding amalRevision =
+                            amalRoom.joinRoomAsync("revision").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(amalSession.sessionId(), "revision", 2L), amalRevision);
+                    assertTrue(
+                            awaitCondition(
+                                    () -> amalChat.isSubscribed()
+                                            && amalRevision.equals(amalChat.activeBinding())
+                                            && amalRevision.equals(amalChat.chatClient().currentBinding()),
+                                    3_000
+                            ),
+                            "Amal must be subscribed to 'revision' (rev 2) before releasing the paused netprog send"
+                    );
+
+                    // 4. Release the paused netprog send worker, then send a fresh revision message
+                    amalChat.chatClient().setBeforeSelectSendTransportTestHook(null);
+                    releasePausedSendWorker.countDown();
+                    assertTrue(pausedSendWorkerResumed.await(3, TimeUnit.SECONDS));
+
+                    String freshRevisionText = "fresh-revision-message-after-switch";
+                    sendChatOnEdt(amalChat, freshRevisionText);
+
+                    assertTrue(
+                            awaitTranscriptContains(priyaChat, "Amal: " + freshRevisionText, 3_000),
+                            "Revision observer Priya must receive the fresh revision message"
+                    );
+                    assertTrue(
+                            awaitTranscriptContains(amalChat, "Amal: " + freshRevisionText, 3_000),
+                            "Amal in revision must receive her fresh revision message echo"
+                    );
+
+                    AtomicReference<String> priyaTranscriptRef = new AtomicReference<>("");
+                    AtomicReference<String> amalTranscriptRef = new AtomicReference<>("");
+                    SwingUtilities.invokeAndWait(() -> {
+                        priyaTranscriptRef.set(priyaChat.transcriptText().trim());
+                        amalTranscriptRef.set(amalChat.transcriptText().trim());
+                    });
+
+                    System.out.printf(
+                            "[M1+M5 Switch-During-Send Observation] priyaRevisionTranscript=\"%s\" | amalRevisionTranscript=\"%s\"%n",
+                            priyaTranscriptRef.get().replace("\n", " || "),
+                            amalTranscriptRef.get().replace("\n", " || ")
+                    );
+
+                    assertFalse(
+                            priyaTranscriptRef.get().contains(staleNetprogText),
+                            "Revision observer Priya must never receive the superseded netprog text, got: "
+                                    + priyaTranscriptRef.get()
+                    );
+                    assertFalse(
+                            amalTranscriptRef.get().contains(staleNetprogText),
+                            "Amal's revision transcript must never receive the superseded netprog text, got: "
+                                    + amalTranscriptRef.get()
+                    );
+                } finally {
+                    releasePausedSendWorker.countDown();
+                    amalRoom.dispose();
+                    priyaRoom.dispose();
+                }
+            }
+        }
+    }
+
+    private static void sendChatOnEdt(ChatPanel chatPanel, String text) throws Exception {
+        SwingUtilities.invokeAndWait(() -> {
+            chatPanel.messageField().setText(text);
+            chatPanel.sendButton().doClick();
+        });
+    }
+
+    private static boolean awaitTranscriptContains(ChatPanel chatPanel, String expectedToken, long timeoutMs)
+            throws Exception {
+        return awaitCondition(() -> {
+            AtomicReference<String> transcript = new AtomicReference<>("");
+            try {
+                SwingUtilities.invokeAndWait(() -> transcript.set(chatPanel.transcriptText()));
+            } catch (Exception ignored) {
+            }
+            return transcript.get().contains(expectedToken);
+        }, timeoutMs);
+    }
+
+    private static boolean awaitCondition(java.util.function.BooleanSupplier condition, long timeoutMs)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (System.nanoTime() < deadline) {
+            if (condition.getAsBoolean()) {
+                return true;
+            }
+            Thread.sleep(20L);
+        }
+        return condition.getAsBoolean();
+    }
+
+    private static StudyLinkConfig configWithChatPort(StudyLinkConfig base, int chatPort) {
+        return new StudyLinkConfig(
+                base.serverId(),
+                base.serverHost(),
+                base.networkInterface(),
+                base.discoveryPort(),
+                base.roomsPort(),
+                chatPort,
+                base.filesPort(),
+                base.notesPort(),
+                base.dataDir(),
+                base.tlsProtocol(),
+                base.tlsServerStore(),
+                base.tlsClientTrustStore(),
+                base.rooms(),
+                base.maxFrameBytes(),
+                base.maxUdpBytes(),
+                base.maxChatTextBytes(),
+                base.maxNoteTextBytes(),
+                base.maxFileSizeBytes(),
+                base.fileWorkerThreads(),
+                base.fileQueueCapacity(),
+                base.maxSlowClientQueueBytes(),
+                base.maxInboxNotesPerRoom(),
+                base.maxFilesPerRoom(),
+                base.discoveryTimeoutMs(),
+                base.heartbeatIntervalMs(),
+                base.presenceExpiryMs(),
+                base.presenceHideMs(),
+                base.controlPingIntervalMs(),
+                base.controlSessionExpiryMs()
+        );
     }
 
     private static RoomLifecyclePanel createPanelOnEdt(StudyLinkConfig config) throws Exception {
