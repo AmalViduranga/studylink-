@@ -13,6 +13,7 @@ import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.nio.channels.UnresolvedAddressException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import lk.studylink.shared.config.StudyLinkConfig;
 import lk.studylink.shared.model.ChatEvent;
 import lk.studylink.shared.model.RoomBinding;
@@ -76,6 +78,9 @@ public final class ChatClient implements AutoCloseable {
     private volatile ActiveSubscription activeSubscription;
     private volatile boolean closed = false;
     private volatile boolean lastFailedAttemptResourcesClosed = false;
+    private volatile Runnable beforeSelectSendTransportTestHook;
+    private volatile Runnable beforePublishSubscriptionTestHook;
+    private volatile Consumer<ChatEvent> onPrePublishEventBufferedTestHook;
 
     /**
      * Creates a chat client targeting {@code config.serverHost()} and {@code config.chatPort()}
@@ -197,6 +202,37 @@ public final class ChatClient implements AutoCloseable {
     }
 
     /**
+     * Returns the current subscription attempt generation counter.
+     */
+    public long currentSubscriptionGeneration() {
+        return subscribeGeneration.get();
+    }
+
+    /**
+     * Test hook invoked inside {@code send(...)} after text validation and immediately before
+     * selecting the transport subscription.
+     */
+    public void setBeforeSelectSendTransportTestHook(Runnable hook) {
+        this.beforeSelectSendTransportTestHook = hook;
+    }
+
+    /**
+     * Test hook invoked inside {@code subscribe(...)} after a successful {@code SUBSCRIBE} reply
+     * is received and immediately before publishing {@code activeSubscription}.
+     */
+    public void setBeforePublishSubscriptionTestHook(Runnable hook) {
+        this.beforePublishSubscriptionTestHook = hook;
+    }
+
+    /**
+     * Test hook invoked on the NIO I/O thread when a valid {@code CHAT_EVENT} arrives after a
+     * successful {@code SUBSCRIBE} reply while {@code activeSubscription} is not yet published.
+     */
+    public void setOnPrePublishEventBufferedTestHook(Consumer<ChatEvent> hook) {
+        this.onPrePublishEventBufferedTestHook = hook;
+    }
+
+    /**
      * Closes any previous room subscription, opens a fresh NIO TCP connection to the chat server,
      * and subscribes using {@code binding}.
      *
@@ -242,14 +278,17 @@ public final class ChatClient implements AutoCloseable {
             ActiveSubscription newSub = openSubscription(attempt, target, binding, listener);
             try {
                 if (isAttemptAborted(attempt)) {
+                    newSub.discardBufferedEventsAndMarkClosed();
                     closeSubscriptionInternal(newSub, false);
                     throw new ChatException("SUPERSEDED", "Chat subscription attempt was cancelled or superseded");
                 }
                 String reqId = nextRequestId();
+                newSub.markSubscribeRequest(reqId);
                 JsonObject request = ChatProtocol.buildSubscribeRequest(reqId, binding);
                 JsonObject response = newSub.sendAndAwait(reqId, request, DEFAULT_OP_TIMEOUT_MS);
                 assertSuccessResponse(response);
             } catch (ChatException e) {
+                newSub.discardBufferedEventsAndMarkClosed();
                 closeSubscriptionInternal(newSub, false);
                 synchronized (lifecycleLock) {
                     if (activeSubscription == newSub) {
@@ -257,6 +296,11 @@ public final class ChatClient implements AutoCloseable {
                     }
                 }
                 throw e;
+            }
+
+            Runnable publishHook = this.beforePublishSubscriptionTestHook;
+            if (publishHook != null) {
+                publishHook.run();
             }
 
             ActiveSubscription displaced = null;
@@ -272,9 +316,11 @@ public final class ChatClient implements AutoCloseable {
                 closeSubscriptionInternal(displaced, false);
             }
             if (!published) {
+                newSub.discardBufferedEventsAndMarkClosed();
                 closeSubscriptionInternal(newSub, false);
                 throw new ChatException("SUPERSEDED", "Chat subscription attempt was cancelled or superseded");
             }
+            newSub.activateAndFlushBufferedEvents();
         } finally {
             trackedAttempts.remove(attempt);
         }
@@ -288,6 +334,23 @@ public final class ChatClient implements AutoCloseable {
      * @throws ChatException if not subscribed, validation fails, or the server rejects the message
      */
     public String send(String text) throws ChatException {
+        return send(0L, null, text);
+    }
+
+    /**
+     * Validates and submits a chat message bound to a specific {@code expectedBinding} (and
+     * optional {@code expectedAttemptId} when {@code > 0}). If the active subscription has been
+     * closed, replaced, or superseded since the send was initiated, the send is rejected with
+     * {@code SUPERSEDED} without forwarding the text on the replacement subscription.
+     *
+     * @param expectedAttemptId expected subscription attempt generation ({@code <= 0} to check binding only)
+     * @param expectedBinding   expected room binding that owned the compose action (or {@code null} for any current)
+     * @param text              UTF-8 chat text (1..2,048 bytes, non-blank)
+     * @return server-assigned message ID once accepted
+     * @throws ChatException if not subscribed, superseded, validation fails, or the server rejects the message
+     */
+    public String send(long expectedAttemptId, RoomBinding expectedBinding, String text)
+            throws ChatException {
         String validationError = ChatProtocol.validateChatTextErrorCode(text, maxChatTextBytes);
         if (validationError != null) {
             String message = ChatProtocol.ERR_TOO_LARGE.equals(validationError)
@@ -296,15 +359,34 @@ public final class ChatClient implements AutoCloseable {
             throw new ChatException(validationError, message);
         }
 
+        Runnable hook = this.beforeSelectSendTransportTestHook;
+        if (hook != null) {
+            hook.run();
+        }
+
         ActiveSubscription sub = this.activeSubscription;
         if (sub == null || !sub.isOpen()) {
+            if (expectedBinding != null || expectedAttemptId > 0L) {
+                throw new ChatException(
+                        "SUPERSEDED",
+                        "Original room chat subscription was closed or superseded before send"
+                );
+            }
             throw new ChatException(ChatProtocol.ERR_NOT_SUBSCRIBED,
                     "Not subscribed to an active chat room");
+        }
+        if ((expectedBinding != null && !expectedBinding.equals(sub.binding))
+                || (expectedAttemptId > 0L && sub.attemptId != expectedAttemptId)
+                || (expectedAttemptId > 0L && subscribeGeneration.get() != expectedAttemptId)) {
+            throw new ChatException(
+                    "SUPERSEDED",
+                    "Original room chat subscription was superseded before send"
+            );
         }
 
         String reqId = nextRequestId();
         JsonObject request = ChatProtocol.buildChatSendRequest(reqId, text);
-        JsonObject response = sub.sendAndAwait(reqId, request, DEFAULT_OP_TIMEOUT_MS);
+        JsonObject response = sub.sendChatAndAwait(reqId, request, DEFAULT_OP_TIMEOUT_MS);
         JsonObject data = assertSuccessResponse(response);
         String messageId = ChatProtocol.extractStrictString(data, "messageId");
         return messageId != null ? messageId : "";
@@ -578,6 +660,13 @@ public final class ChatClient implements AutoCloseable {
         }
     }
 
+    private enum DeliveryState {
+        HANDSHAKING,
+        ACCEPTED_BUFFERING,
+        PUBLISHED_LIVE,
+        REJECTED_OR_CLOSED
+    }
+
     private final class ActiveSubscription {
 
         private final long attemptId;
@@ -589,9 +678,13 @@ public final class ChatClient implements AutoCloseable {
         private final NioFrameAccumulator accumulator;
         private final ArrayDeque<ByteBuffer> outboundQueue = new ArrayDeque<>();
         private final Object outboundLock = new Object();
+        private final Object deliveryLock = new Object();
+        private final List<ChatEvent> prePublishEvents = new ArrayList<>();
         private final Map<String, CompletableFuture<JsonObject>> pendingResponses = new ConcurrentHashMap<>();
         private final AtomicBoolean closedFlag = new AtomicBoolean(false);
         private final Thread ioThread;
+        private volatile String subscribeRequestId;
+        private DeliveryState deliveryState = DeliveryState.HANDSHAKING;
 
         private ActiveSubscription(
                 long attemptId,
@@ -620,12 +713,62 @@ public final class ChatClient implements AutoCloseable {
             ioThread.start();
         }
 
+        private void markSubscribeRequest(String requestId) {
+            this.subscribeRequestId = requestId;
+        }
+
+        private void discardBufferedEventsAndMarkClosed() {
+            synchronized (deliveryLock) {
+                deliveryState = DeliveryState.REJECTED_OR_CLOSED;
+                prePublishEvents.clear();
+            }
+        }
+
+        private void activateAndFlushBufferedEvents() {
+            synchronized (deliveryLock) {
+                if (closedFlag.get()
+                        || deliveryState != DeliveryState.ACCEPTED_BUFFERING
+                        || !isCurrentActiveSubscription()) {
+                    prePublishEvents.clear();
+                    deliveryState = DeliveryState.REJECTED_OR_CLOSED;
+                    return;
+                }
+                for (ChatEvent buffered : prePublishEvents) {
+                    if (!isCurrentActiveSubscription()) {
+                        break;
+                    }
+                    listener.onChatEvent(buffered);
+                }
+                prePublishEvents.clear();
+                deliveryState = isCurrentActiveSubscription()
+                        ? DeliveryState.PUBLISHED_LIVE
+                        : DeliveryState.REJECTED_OR_CLOSED;
+            }
+        }
+
         private boolean isOpen() {
             return !closedFlag.get() && channel.isOpen() && selector.isOpen();
         }
 
+        private JsonObject sendChatAndAwait(String requestId, JsonObject frame, long timeoutMs)
+                throws ChatException {
+            if (!isCurrentActiveSubscription() || ChatClient.this.subscribeGeneration.get() != attemptId) {
+                throw new ChatException("SUPERSEDED", "Original room chat subscription was superseded before send");
+            }
+            return sendAndAwaitInternal(requestId, frame, timeoutMs, true);
+        }
+
         private JsonObject sendAndAwait(String requestId, JsonObject frame, long timeoutMs)
                 throws ChatException {
+            return sendAndAwaitInternal(requestId, frame, timeoutMs, false);
+        }
+
+        private JsonObject sendAndAwaitInternal(
+                String requestId,
+                JsonObject frame,
+                long timeoutMs,
+                boolean requirePublishedCurrentSubscription
+        ) throws ChatException {
             if (!isOpen()) {
                 throw new ChatException("DISCONNECTED", "Chat connection is closed");
             }
@@ -644,6 +787,15 @@ public final class ChatClient implements AutoCloseable {
                 if (!isOpen()) {
                     pendingResponses.remove(requestId);
                     throw new ChatException("DISCONNECTED", "Chat connection closed before send");
+                }
+                if (requirePublishedCurrentSubscription
+                        && (!isCurrentActiveSubscription()
+                                || ChatClient.this.subscribeGeneration.get() != attemptId)) {
+                    pendingResponses.remove(requestId);
+                    throw new ChatException(
+                            "SUPERSEDED",
+                            "Original room chat subscription was superseded before send"
+                    );
                 }
                 outboundQueue.addLast(ByteBuffer.wrap(encoded));
             }
@@ -765,6 +917,20 @@ public final class ChatClient implements AutoCloseable {
         private void dispatchServerFrame(JsonObject frame) {
             String requestId = ChatProtocol.extractValidRequestId(frame);
             if (requestId != null) {
+                if (requestId.equals(this.subscribeRequestId)) {
+                    synchronized (deliveryLock) {
+                        JsonElement okElem = frame.get("ok");
+                        boolean ok = okElem != null && okElem.isJsonPrimitive()
+                                && okElem.getAsJsonPrimitive().isBoolean()
+                                && okElem.getAsJsonPrimitive().getAsBoolean();
+                        if (ok && !closedFlag.get() && deliveryState == DeliveryState.HANDSHAKING) {
+                            deliveryState = DeliveryState.ACCEPTED_BUFFERING;
+                        } else {
+                            deliveryState = DeliveryState.REJECTED_OR_CLOSED;
+                            prePublishEvents.clear();
+                        }
+                    }
+                }
                 CompletableFuture<JsonObject> future = pendingResponses.remove(requestId);
                 if (future != null) {
                     future.complete(frame);
@@ -785,14 +951,27 @@ public final class ChatClient implements AutoCloseable {
                 return;
             }
 
-            // Discard stale or cross-room events before forwarding to the UI/listener
-            if (!isCurrentActiveSubscription()) {
-                return;
-            }
             if (!binding.roomId().equals(event.roomId())) {
                 return;
             }
-            listener.onChatEvent(event);
+
+            Consumer<ChatEvent> bufferedHookToRun = null;
+            synchronized (deliveryLock) {
+                if (closedFlag.get()
+                        || deliveryState == DeliveryState.HANDSHAKING
+                        || deliveryState == DeliveryState.REJECTED_OR_CLOSED) {
+                    return;
+                }
+                if (deliveryState == DeliveryState.ACCEPTED_BUFFERING) {
+                    prePublishEvents.add(event);
+                    bufferedHookToRun = ChatClient.this.onPrePublishEventBufferedTestHook;
+                } else if (deliveryState == DeliveryState.PUBLISHED_LIVE && isCurrentActiveSubscription()) {
+                    listener.onChatEvent(event);
+                }
+            }
+            if (bufferedHookToRun != null) {
+                bufferedHookToRun.accept(event);
+            }
         }
 
         private boolean isCurrentActiveSubscription() {
@@ -809,6 +988,10 @@ public final class ChatClient implements AutoCloseable {
             boolean wasCurrent = (ChatClient.this.activeSubscription == this);
             if (!closedFlag.compareAndSet(false, true)) {
                 return;
+            }
+            synchronized (deliveryLock) {
+                deliveryState = DeliveryState.REJECTED_OR_CLOSED;
+                prePublishEvents.clear();
             }
 
             ChatException disconnectEx = new ChatException("DISCONNECTED", reason);

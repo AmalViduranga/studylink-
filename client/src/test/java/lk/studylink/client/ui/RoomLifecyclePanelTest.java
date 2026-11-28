@@ -999,6 +999,163 @@ class RoomLifecyclePanelTest {
         }
     }
 
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    void clickingSendInNetprogPausedBeforeTransportSelectAndReleasedAfterSwitchToRevisionNeverLeaksToRevision()
+            throws Exception {
+        StudyLinkConfig baseConfig = StudyLinkConfig.srsDefaults();
+        RoomSessionRegistry registry = new RoomSessionRegistry(baseConfig);
+
+        try (ChatServer chatServer = new ChatServer("127.0.0.1", 0, baseConfig, registry)) {
+            chatServer.start();
+            StudyLinkConfig serverConfig = configWithChatPort(baseConfig, chatServer.boundPort());
+
+            try (RoomControlServer roomServer = new RoomControlServer("127.0.0.1", 0, serverConfig, registry)) {
+                roomServer.start();
+
+                AtomicReference<ChatPanel> amalChatRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> amalRoomRef = new AtomicReference<>();
+                AtomicReference<ChatPanel> priyaChatRef = new AtomicReference<>();
+                AtomicReference<RoomLifecyclePanel> priyaRoomRef = new AtomicReference<>();
+
+                SwingUtilities.invokeAndWait(() -> {
+                    ChatPanel amalChat = new ChatPanel(serverConfig);
+                    RoomLifecyclePanel amalRoom = new RoomLifecyclePanel(
+                            serverConfig,
+                            new RoomClient(serverConfig),
+                            amalChat
+                    );
+                    amalRoom.hostField().setText("127.0.0.1");
+                    amalRoom.portField().setText(Integer.toString(roomServer.boundPort()));
+                    amalRoom.displayNameField().setText("Amal");
+                    amalChatRef.set(amalChat);
+                    amalRoomRef.set(amalRoom);
+
+                    ChatPanel priyaChat = new ChatPanel(serverConfig);
+                    RoomLifecyclePanel priyaRoom = new RoomLifecyclePanel(
+                            serverConfig,
+                            new RoomClient(serverConfig),
+                            priyaChat
+                    );
+                    priyaRoom.hostField().setText("127.0.0.1");
+                    priyaRoom.portField().setText(Integer.toString(roomServer.boundPort()));
+                    priyaRoom.displayNameField().setText("Priya");
+                    priyaChatRef.set(priyaChat);
+                    priyaRoomRef.set(priyaRoom);
+                });
+
+                ChatPanel amalChat = amalChatRef.get();
+                RoomLifecyclePanel amalRoom = amalRoomRef.get();
+                ChatPanel priyaChat = priyaChatRef.get();
+                RoomLifecyclePanel priyaRoom = priyaRoomRef.get();
+
+                CountDownLatch sendWorkerPausedBeforeTransport = new CountDownLatch(1);
+                CountDownLatch releasePausedSendWorker = new CountDownLatch(1);
+                CountDownLatch pausedSendWorkerResumed = new CountDownLatch(1);
+
+                try {
+                    SessionInfo amalSession = amalRoom.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+                    SessionInfo priyaSession = priyaRoom.connectAsync().get(5, TimeUnit.SECONDS).orElseThrow();
+
+                    // 1. Amal joins "netprog" (rev 1); Priya joins "revision" (rev 1) as the revision observer
+                    RoomBinding amalNetprog =
+                            amalRoom.joinRoomAsync("netprog").get(5, TimeUnit.SECONDS).orElseThrow();
+                    RoomBinding priyaRevision =
+                            priyaRoom.joinRoomAsync("revision").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(amalSession.sessionId(), "netprog", 1L), amalNetprog);
+                    assertEquals(new RoomBinding(priyaSession.sessionId(), "revision", 1L), priyaRevision);
+                    assertTrue(awaitCondition(amalChat::isSubscribed, 3_000));
+                    assertTrue(awaitCondition(priyaChat::isSubscribed, 3_000));
+
+                    // 2. Install deterministic hook pausing Amal's send worker right before it selects the transport
+                    AtomicBoolean pauseFirstSend = new AtomicBoolean(true);
+                    amalChat.chatClient().setBeforeSelectSendTransportTestHook(() -> {
+                        if (pauseFirstSend.compareAndSet(true, false)) {
+                            sendWorkerPausedBeforeTransport.countDown();
+                            while (true) {
+                                try {
+                                    if (!releasePausedSendWorker.await(5, TimeUnit.SECONDS)) {
+                                        throw new IllegalStateException("Timed out waiting to release paused send worker");
+                                    }
+                                    break;
+                                } catch (InterruptedException ignored) {
+                                }
+                            }
+                            pausedSendWorkerResumed.countDown();
+                        }
+                    });
+
+                    // Click Send in "netprog" and wait until the send worker is paused before transport selection
+                    String staleNetprogText = "stale-netprog-text-must-not-leak-to-revision";
+                    sendChatOnEdt(amalChat, staleNetprogText);
+                    assertTrue(
+                            sendWorkerPausedBeforeTransport.await(3, TimeUnit.SECONDS),
+                            "Send worker must pause before selecting transport"
+                    );
+
+                    // 3. Switch Amal from "netprog" (rev 1) to "revision" (rev 2) and wait for new subscription
+                    RoomBinding amalRevision =
+                            amalRoom.joinRoomAsync("revision").get(5, TimeUnit.SECONDS).orElseThrow();
+                    assertEquals(new RoomBinding(amalSession.sessionId(), "revision", 2L), amalRevision);
+                    assertTrue(
+                            awaitCondition(
+                                    () -> amalChat.isSubscribed()
+                                            && amalRevision.equals(amalChat.activeBinding())
+                                            && amalRevision.equals(amalChat.chatClient().currentBinding()),
+                                    3_000
+                            ),
+                            "Amal must be subscribed to 'revision' (rev 2) before releasing the paused netprog send"
+                    );
+
+                    // 4. Release the paused netprog send worker, then send a fresh revision message
+                    amalChat.chatClient().setBeforeSelectSendTransportTestHook(null);
+                    releasePausedSendWorker.countDown();
+                    assertTrue(pausedSendWorkerResumed.await(3, TimeUnit.SECONDS));
+
+                    String freshRevisionText = "fresh-revision-message-after-switch";
+                    sendChatOnEdt(amalChat, freshRevisionText);
+
+                    assertTrue(
+                            awaitTranscriptContains(priyaChat, "Amal: " + freshRevisionText, 3_000),
+                            "Revision observer Priya must receive the fresh revision message"
+                    );
+                    assertTrue(
+                            awaitTranscriptContains(amalChat, "Amal: " + freshRevisionText, 3_000),
+                            "Amal in revision must receive her fresh revision message echo"
+                    );
+
+                    AtomicReference<String> priyaTranscriptRef = new AtomicReference<>("");
+                    AtomicReference<String> amalTranscriptRef = new AtomicReference<>("");
+                    SwingUtilities.invokeAndWait(() -> {
+                        priyaTranscriptRef.set(priyaChat.transcriptText().trim());
+                        amalTranscriptRef.set(amalChat.transcriptText().trim());
+                    });
+
+                    System.out.printf(
+                            "[M1+M5 Switch-During-Send Observation] priyaRevisionTranscript=\"%s\" | amalRevisionTranscript=\"%s\"%n",
+                            priyaTranscriptRef.get().replace("\n", " || "),
+                            amalTranscriptRef.get().replace("\n", " || ")
+                    );
+
+                    assertFalse(
+                            priyaTranscriptRef.get().contains(staleNetprogText),
+                            "Revision observer Priya must never receive the superseded netprog text, got: "
+                                    + priyaTranscriptRef.get()
+                    );
+                    assertFalse(
+                            amalTranscriptRef.get().contains(staleNetprogText),
+                            "Amal's revision transcript must never receive the superseded netprog text, got: "
+                                    + amalTranscriptRef.get()
+                    );
+                } finally {
+                    releasePausedSendWorker.countDown();
+                    amalRoom.dispose();
+                    priyaRoom.dispose();
+                }
+            }
+        }
+    }
+
     private static void sendChatOnEdt(ChatPanel chatPanel, String text) throws Exception {
         SwingUtilities.invokeAndWait(() -> {
             chatPanel.messageField().setText(text);

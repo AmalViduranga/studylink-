@@ -58,6 +58,7 @@ public final class ChatPanel extends JPanel {
     private final JButton sendButton = new JButton("Send");
 
     private volatile RoomBinding activeBinding;
+    private volatile long activeAttemptId = 0L;
     private volatile boolean subscribed = false;
 
     /**
@@ -120,6 +121,7 @@ public final class ChatPanel extends JPanel {
         long generation = activeUiGeneration.incrementAndGet();
         long attemptId = chatClient.reserveSubscriptionGeneration();
         this.activeBinding = binding;
+        this.activeAttemptId = attemptId;
         this.subscribed = false;
 
         runOnEdt(() -> {
@@ -241,6 +243,7 @@ public final class ChatPanel extends JPanel {
         long generation = activeUiGeneration.incrementAndGet();
         long attemptId = chatClient.reserveSubscriptionGeneration();
         this.activeBinding = null;
+        this.activeAttemptId = 0L;
         this.subscribed = false;
 
         runOnEdt(() -> {
@@ -288,8 +291,9 @@ public final class ChatPanel extends JPanel {
         }
 
         RoomBinding current = this.activeBinding;
+        long attemptId = this.activeAttemptId;
         long generation = activeUiGeneration.get();
-        if (!subscribed || current == null) {
+        if (!subscribed || current == null || attemptId <= 0L) {
             setStatus("Join a room before sending chat messages.", ERROR_STATUS_COLOR);
             return;
         }
@@ -297,15 +301,19 @@ public final class ChatPanel extends JPanel {
         sendButton.setEnabled(false);
         try {
             sendExecutor.execute(() -> {
-                if (disposed.get() || activeUiGeneration.get() != generation) {
+                if (disposed.get()
+                        || activeUiGeneration.get() != generation
+                        || !current.equals(activeBinding)
+                        || activeAttemptId != attemptId) {
                     return;
                 }
                 try {
-                    chatClient.send(text);
+                    chatClient.send(attemptId, current, text);
                     runOnEdt(() -> {
                         if (!disposed.get()
                                 && activeUiGeneration.get() == generation
-                                && current.equals(activeBinding)) {
+                                && current.equals(activeBinding)
+                                && activeAttemptId == attemptId) {
                             messageField.setText("");
                             setStatus("Connected", OK_STATUS_COLOR);
                             updateControlsEnabled(subscribed);
@@ -313,10 +321,14 @@ public final class ChatPanel extends JPanel {
                         }
                     });
                 } catch (ChatException e) {
+                    if ("SUPERSEDED".equals(e.errorCode())) {
+                        return;
+                    }
                     runOnEdt(() -> {
                         if (!disposed.get()
                                 && activeUiGeneration.get() == generation
-                                && current.equals(activeBinding)) {
+                                && current.equals(activeBinding)
+                                && activeAttemptId == attemptId) {
                             setStatus("Send failed (" + e.errorCode() + "): " + e.getMessage(),
                                     ERROR_STATUS_COLOR);
                             updateControlsEnabled(subscribed);
@@ -404,6 +416,7 @@ public final class ChatPanel extends JPanel {
         chatClient.reserveSubscriptionGeneration();
         subscribed = false;
         activeBinding = null;
+        activeAttemptId = 0L;
         runOnEdt(() -> {
             roomTitleLabel.setText("No room joined");
             transcriptArea.setText("");
