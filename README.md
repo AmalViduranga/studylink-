@@ -252,7 +252,12 @@ Once the networking features (`M1`–`M5`) are integrated, use the following mul
      - Client PowerShell: `$env:STUDYLINK_TRUSTSTORE_PASSWORD = "<client-truststore-password>"`
 3. **Configure `config/studylink.properties`:**
    - Set `server.host=192.168.1.50` (and the active `network.interface`) on the host and clients.
-   - Ensure firewall rules on the host allow inbound **UDP `45400`** and **TCP `45401`–`45404`**.
+   - Ensure firewall rules on the host allow inbound **UDP `45400`** (`M2` discovery & presence) and **TCP `45401`–`45404`** (`M1` rooms `45401`, `M5` chat `45402`, `M3` files `45403`, `M4` TLS notes `45404`). Example in Windows PowerShell (Run as Administrator):
+     ```powershell
+     New-NetFirewallRule -DisplayName "StudyLink UDP Discovery (M2)" -Direction Inbound -Protocol UDP -LocalPort 45400 -Action Allow
+     New-NetFirewallRule -DisplayName "StudyLink TCP Services (M1,M3,M4,M5)" -Direction Inbound -Protocol TCP -LocalPort 45401-45404 -Action Allow
+     ```
+   - If the classroom Wi-Fi filters UDP broadcasts or enables client isolation, use **Apply Manual** (`Manual Host` + `Port`) as the fallback to enter the host's IPv4 address and TCP control port (`45401`).
 4. **Start the Host Server (Laptop 1):**
    ```powershell
    java -jar server/target/studylink-server.jar --config config/studylink.properties

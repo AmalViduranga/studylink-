@@ -190,10 +190,21 @@ Standard error codes across features (SRS Sections 5 & 6.3–6.4):
 
 ### 3.3 UDP Datagrams (Port `45400` — M2 Discovery & Presence)
 
+Implemented by `lk.studylink.server.discovery.DiscoveryServer`, `lk.studylink.server.discovery.PresenceRegistry`, `lk.studylink.client.discovery.DiscoveryClient`, `lk.studylink.client.discovery.PresenceClient`, and `lk.studylink.shared.protocol.DiscoveryProtocol`.
+
 - Each UDP packet carries **one** UTF-8 JSON object without a 4-byte length prefix.
-- Datagrams exceeding `1,200` bytes (`ProtocolConstants.MAX_UDP_PAYLOAD_BYTES`, SRS Q06) or carrying an unknown protocol version `"v"` are silently ignored.
-- **Discovery:** Client broadcasts `DISCOVER` with `"v": 1` and a random `"nonce"`. Server replies via unicast `OFFER` echoing `"nonce"`, `"serverId"`, and `"controlPort"` (`45401`). Client derives the host IP address from the responding datagram source and deduplicates offers by `serverId` within a `3,000 ms` window (retrying once). If no reply arrives within 3 seconds, manual host/port entry is offered.
-- **Presence:** Joined client sends unicast `HEARTBEAT` every `3,000 ms` with its current `RoomBinding` and a monotonic `"seq"`. Server validates the binding, updates a `10,000 ms` lease on a monotonic clock, and replies with `ROSTER` echoing `"seq"` and current active members. Silent members are hidden within `12,000 ms`.
+- Datagrams exceeding `1,200` bytes (`ProtocolConstants.MAX_UDP_PAYLOAD_BYTES`, SRS Q06), invalid UTF-8, malformed JSON, or carrying an unknown protocol version `"v"` (`!= 1`) are silently ignored.
+- **Discovery (`DISCOVER` -> `OFFER`):**
+  - Client broadcasts `DISCOVER`: `{"v":1,"op":"DISCOVER","nonce":"<uuid>"}`
+  - Server replies via unicast `OFFER`: `{"v":1,"op":"OFFER","nonce":"<uuid>","serverId":"studylink-local","controlPort":45401}`
+  - Client derives the host IP address from the responding datagram sender address, matches `"nonce"` and `"v"`, and deduplicates offers by `serverId` within `timeouts.discoveryMs` (`3,000 ms`, retrying once at midpoint).
+- **Presence (`HEARTBEAT` -> `ROSTER`):**
+  - Joined client sends unicast `HEARTBEAT` every `timeouts.heartbeatIntervalMs` (`3,000 ms`):
+    `{"v":1,"op":"HEARTBEAT","seq":7,"binding":{"sessionId":"s-demo","roomId":"netprog","revision":2}}`
+  - Server validates `binding` against `MembershipView.isCurrent(binding)`, ignores out-of-order `seq <= lastSeq`, updates a `10,000 ms` (`timeouts.presenceExpiryMs`) monotonic lease, and replies via unicast `ROSTER`:
+    `{"v":1,"op":"ROSTER","seq":7,"roomId":"netprog","revision":2,"members":[{"name":"Amal"}]}`
+  - Client ignores `ROSTER` replies with mismatched `roomId`/`revision` or `seq <= lastAppliedSeq`. Silent members are hidden within `12,000 ms`, and UDP loss affects only the presence indicator (`Presence unavailable`) without closing the TCP session.
+- **Security / Authentication Note:** Discovery and presence UDP datagrams are unauthenticated. The `nonce` in `DISCOVER`/`OFFER` only correlates a reply to its request and rejects stale or unsolicited replies; it does **not** prove server identity. On the supervised classroom LAN this is accepted, while server identity verification for confidential private notes is handled by M4's TLS 1.3 certificate and SAN validation (`45404`).
 
 ### 3.4 File Transfer Stream Handshake (Port `45403` — M3 Files)
 
