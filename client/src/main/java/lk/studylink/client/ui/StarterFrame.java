@@ -27,10 +27,14 @@ import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.SwingConstants;
+import javax.swing.Timer;
 import javax.swing.table.DefaultTableModel;
+import lk.studylink.client.rooms.AdvertisedServicePorts;
 import lk.studylink.client.rooms.RoomClient;
 import lk.studylink.shared.config.StudyLinkConfig;
+import lk.studylink.shared.model.Endpoint;
 import lk.studylink.shared.model.FeatureServiceSpec;
+import lk.studylink.shared.model.RoomBinding;
 
 /**
  * Main Swing desktop window for the StudyLink student client rendered with FlatLaf Light on the
@@ -48,7 +52,11 @@ public final class StarterFrame extends JFrame {
 
     private final RoomLifecyclePanel roomLifecyclePanel;
     private final ChatPanel chatPanel;
+    private final DiscoveryConnectionPanel discoveryConnectionPanel;
+    private final PresenceRosterPanel presenceRosterPanel;
+    private final Timer presenceSyncTimer;
     private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
+    private RoomBinding lastObservedBinding = null;
 
     public StarterFrame(StudyLinkConfig config, String configSource) {
         this(
@@ -98,6 +106,14 @@ public final class StarterFrame extends JFrame {
 
         this.chatPanel = chatPanel;
         this.roomLifecyclePanel = new RoomLifecyclePanel(config, roomClient, chatPanel);
+        this.presenceRosterPanel = new PresenceRosterPanel(config);
+        this.discoveryConnectionPanel = new DiscoveryConnectionPanel(config, endpoint -> {
+            roomLifecyclePanel.hostField().setText(endpoint.host());
+            roomLifecyclePanel.portField().setText(Integer.toString(endpoint.port()));
+            roomLifecyclePanel.displayNameField().requestFocusInWindow();
+        });
+        this.presenceSyncTimer = new Timer(250, e -> syncPresenceWithRoomState(config, roomClient));
+        this.presenceSyncTimer.start();
 
         addWindowListener(new WindowAdapter() {
             @Override
@@ -124,22 +140,35 @@ public final class StarterFrame extends JFrame {
         headerPanel.add(subtitleLabel, BorderLayout.SOUTH);
         root.add(headerPanel, BorderLayout.NORTH);
 
-        // Tab 1: Unified Room Session (M1) + Live Room Chat (M5) workspace
+        // Tab 1: Unified Discovery (M2) + Room Session (M1) + Live Chat & Roster (M5 + M2) workspace
+        JPanel topWorkspace = new JPanel(new BorderLayout(8, 8));
+        topWorkspace.add(discoveryConnectionPanel, BorderLayout.NORTH);
+        topWorkspace.add(roomLifecyclePanel, BorderLayout.CENTER);
+
         JPanel chatContainer = new JPanel(new BorderLayout());
         chatContainer.setBorder(BorderFactory.createTitledBorder("4. Live Room Chat (Java NIO — M5)"));
         chatContainer.add(chatPanel, BorderLayout.CENTER);
 
+        JSplitPane bottomSplit = new JSplitPane(
+                JSplitPane.HORIZONTAL_SPLIT,
+                chatContainer,
+                presenceRosterPanel
+        );
+        bottomSplit.setResizeWeight(0.72);
+        bottomSplit.setContinuousLayout(true);
+        bottomSplit.setBorder(BorderFactory.createEmptyBorder());
+
         JSplitPane workspaceSplit = new JSplitPane(
                 JSplitPane.VERTICAL_SPLIT,
-                roomLifecyclePanel,
-                chatContainer
+                topWorkspace,
+                bottomSplit
         );
-        workspaceSplit.setResizeWeight(0.48);
+        workspaceSplit.setResizeWeight(0.52);
         workspaceSplit.setContinuousLayout(true);
         workspaceSplit.setBorder(BorderFactory.createEmptyBorder());
 
         JTabbedPane tabs = new JTabbedPane();
-        tabs.addTab("Room Session & Live Chat (M1 + M5)", workspaceSplit);
+        tabs.addTab("Room Session, Discovery & Live Chat (M1 + M2 + M5)", workspaceSplit);
         tabs.addTab("Configuration & Service Endpoints", buildOverviewTab(config, configSource));
         root.add(tabs, BorderLayout.CENTER);
 
@@ -176,18 +205,58 @@ public final class StarterFrame extends JFrame {
         return chatPanel;
     }
 
+    public DiscoveryConnectionPanel discoveryConnectionPanel() {
+        return discoveryConnectionPanel;
+    }
+
+    public PresenceRosterPanel presenceRosterPanel() {
+        return presenceRosterPanel;
+    }
+
     @Override
     public void dispose() {
         cleanupRoomResources();
         super.dispose();
     }
 
+    private void syncPresenceWithRoomState(StudyLinkConfig config, RoomClient roomClient) {
+        if (cleanedUp.get()) {
+            return;
+        }
+        RoomBinding current = roomLifecyclePanel.isConnectedInUi()
+                ? roomLifecyclePanel.currentBinding().orElse(null)
+                : null;
+        if (Objects.equals(lastObservedBinding, current)) {
+            return;
+        }
+        lastObservedBinding = current;
+        if (current == null) {
+            presenceRosterPanel.detachRoom();
+            return;
+        }
+        String host = roomLifecyclePanel.hostField().getText();
+        String effectiveHost = (host != null && !host.trim().isEmpty()) ? host.trim() : config.serverHost();
+        int udpPort = roomClient.advertisedPorts()
+                .map(AdvertisedServicePorts::discoveryUdp)
+                .orElse(config.discoveryPort());
+        presenceRosterPanel.attachRoom(new Endpoint(effectiveHost, udpPort), current);
+    }
+
     private void cleanupRoomResources() {
         if (cleanedUp.compareAndSet(false, true)) {
+            presenceSyncTimer.stop();
             try {
                 roomLifecyclePanel.dispose();
             } finally {
-                chatPanel.dispose();
+                try {
+                    discoveryConnectionPanel.dispose();
+                } finally {
+                    try {
+                        presenceRosterPanel.dispose();
+                    } finally {
+                        chatPanel.dispose();
+                    }
+                }
             }
         }
     }
@@ -248,6 +317,7 @@ public final class StarterFrame extends JFrame {
         for (FeatureServiceSpec spec : services) {
             String status = switch (spec.ownerCode()) {
                 case "M1" -> "Active (RoomClient + Swing Room Workspace)";
+                case "M2" -> "Active (DiscoveryClient + PresenceClient + UDP Server)";
                 case "M5" -> "Active (ChatClient + Swing Live Room Chat)";
                 default -> spec.status();
             };
