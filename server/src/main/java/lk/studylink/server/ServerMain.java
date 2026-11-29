@@ -9,6 +9,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import lk.studylink.server.chat.ChatServer;
+import lk.studylink.server.discovery.DiscoveryServer;
 import lk.studylink.server.rooms.RoomControlServer;
 import lk.studylink.server.rooms.RoomSessionRegistry;
 import lk.studylink.shared.config.CliOptions;
@@ -145,15 +146,41 @@ public final class ServerMain {
 
         int boundRoomsPort = roomControlServer.boundPort();
         int boundChatPort = chatServer.boundPort();
+
+        DiscoveryServer discoveryServer = new DiscoveryServer(config, registry, boundRoomsPort);
+        try {
+            discoveryServer.start();
+        } catch (IOException e) {
+            try {
+                discoveryServer.close();
+            } finally {
+                try {
+                    chatServer.close();
+                } finally {
+                    roomControlServer.close();
+                }
+            }
+            err.println("[studylink-server] Failed to bind UDP discovery/presence service on port "
+                    + config.discoveryPort() + ": " + e.getMessage());
+            err.flush();
+            return 1;
+        }
+
+        int boundDiscoveryPort = discoveryServer.boundPort();
+        String discoveryEndpoint = "0.0.0.0:" + boundDiscoveryPort;
         String roomsEndpoint = config.serverHost() + ":" + boundRoomsPort;
         String chatEndpoint = config.serverHost() + ":" + boundChatPort;
 
         Thread shutdownHook = new Thread(() -> {
             effectiveStopSignal.countDown();
             try {
-                chatServer.close();
+                discoveryServer.close();
             } finally {
-                roomControlServer.close();
+                try {
+                    chatServer.close();
+                } finally {
+                    roomControlServer.close();
+                }
             }
         }, "studylink-server-shutdown-hook");
 
@@ -166,7 +193,7 @@ public final class ServerMain {
         }
 
         try {
-            printStartupBanner(out, loaded, config, roomsEndpoint, chatEndpoint);
+            printStartupBanner(out, loaded, config, discoveryEndpoint, roomsEndpoint, chatEndpoint);
             if (onListeningCallback != null) {
                 onListeningCallback.accept(roomControlServer.boundAddress());
             }
@@ -177,9 +204,13 @@ public final class ServerMain {
             return 0;
         } finally {
             try {
-                chatServer.close();
+                discoveryServer.close();
             } finally {
-                roomControlServer.close();
+                try {
+                    chatServer.close();
+                } finally {
+                    roomControlServer.close();
+                }
             }
             if (hookRegistered) {
                 try {
@@ -188,6 +219,7 @@ public final class ServerMain {
                     // Shutdown is already in progress
                 }
             }
+            out.println("[studylink-server] UDP discovery/presence service stopped (" + discoveryEndpoint + ").");
             out.println("[studylink-server] TCP room-control service stopped (" + roomsEndpoint + ").");
             out.println("[studylink-server] NIO live room-chat service stopped (" + chatEndpoint + ").");
             out.flush();
@@ -198,6 +230,7 @@ public final class ServerMain {
             PrintStream out,
             ConfigLoader.LoadedConfig loaded,
             StudyLinkConfig config,
+            String discoveryEndpoint,
             String roomsEndpoint,
             String chatEndpoint
     ) {
@@ -219,6 +252,7 @@ public final class ServerMain {
         for (FeatureServiceSpec service : FeatureServiceSpec.plannedServices(config)) {
             String status = switch (service.ownerCode()) {
                 case "M1" -> "LISTENING on " + roomsEndpoint;
+                case "M2" -> "LISTENING on " + discoveryEndpoint;
                 case "M5" -> "LISTENING on " + chatEndpoint;
                 default -> service.status();
             };
@@ -230,6 +264,7 @@ public final class ServerMain {
                     status);
         }
         out.println("------------------------------------------------------------------------");
+        out.println("[studylink-server] UDP discovery/presence service listening on " + discoveryEndpoint);
         out.println("[studylink-server] TCP room-control service listening on " + roomsEndpoint);
         out.println("[studylink-server] NIO live room-chat service listening on " + chatEndpoint);
         out.println("Press Ctrl+C to stop the server.");
