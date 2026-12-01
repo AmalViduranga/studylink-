@@ -306,6 +306,56 @@ class FileTransferRulesTest {
         }
     }
 
+    @Nested
+    class Digest {
+
+        @org.junit.jupiter.api.io.TempDir
+        java.nio.file.Path tempDir;
+
+        @Test
+        void toHexIsLowercaseAndZeroPadded() {
+            assertEquals("00ff0a7f80", FileTransferRules.toHex(new byte[]{0, (byte) 0xFF, 0x0A, 0x7F, (byte) 0x80}));
+            assertEquals("", FileTransferRules.toHex(new byte[0]));
+            assertThrows(NullPointerException.class, () -> FileTransferRules.toHex(null));
+        }
+
+        @Test
+        void newSha256ReturnsIndependentInstances() {
+            java.security.MessageDigest a = FileTransferRules.newSha256();
+            java.security.MessageDigest b = FileTransferRules.newSha256();
+            assertEquals("SHA-256", a.getAlgorithm());
+            a.update((byte) 1);
+            assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    FileTransferRules.toHex(b.digest()));
+        }
+
+        @Test
+        void sha256HexOfKnownVectors() throws Exception {
+            java.nio.file.Path abc = java.nio.file.Files.writeString(tempDir.resolve("abc.txt"), "abc");
+            assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                    FileTransferRules.sha256Hex(abc));
+            java.nio.file.Path empty = java.nio.file.Files.write(tempDir.resolve("empty.bin"), new byte[0]);
+            assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    FileTransferRules.sha256Hex(empty));
+        }
+
+        @Test
+        void sha256HexStreamsFilesLargerThanItsBuffer() throws Exception {
+            byte[] data = new byte[FileTransferRules.DIGEST_BUFFER_BYTES * 3 + 17];
+            new java.util.Random(3).nextBytes(data);
+            java.nio.file.Path file = java.nio.file.Files.write(tempDir.resolve("big.bin"), data);
+            String expected = FileTransferRules.toHex(FileTransferRules.newSha256().digest(data));
+            assertEquals(expected, FileTransferRules.sha256Hex(file));
+            assertTrue(FileTransferRules.isCanonicalSha256Hex(expected));
+            assertEquals(64 * 1024, FileTransferRules.DIGEST_BUFFER_BYTES);
+        }
+
+        @Test
+        void sha256HexOfMissingFileThrows() {
+            assertThrows(java.io.IOException.class, () -> FileTransferRules.sha256Hex(tempDir.resolve("missing")));
+        }
+    }
+
     @Test
     void allowedExtensionsAreImmutable() {
         assertEquals(java.util.List.of(".pdf", ".txt"), FileTransferRules.ALLOWED_EXTENSIONS);

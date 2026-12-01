@@ -1,6 +1,13 @@
 package lk.studylink.shared.protocol;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Objects;
@@ -17,6 +24,9 @@ import java.util.regex.Pattern;
  * the same plain {@code String} codes as the rest of protocol v1 ({@code ChatProtocol},
  * {@code RoomControlServer}). Inputs are never trimmed, normalized or otherwise modified, except
  * {@link #normalizeSha256(String)}, which lowercases an already-valid digest.
+ *
+ * <p>The digest helpers ({@link #newSha256()}, {@link #toHex(byte[])}, {@link #sha256Hex(Path)})
+ * are the single SHA-256 implementation shared by the server store and the client.
  *
  * <p>Type checks (a missing or non-string JSON field gives {@code BAD_REQUEST}) belong to the
  * protocol parser, not to this class.
@@ -189,6 +199,46 @@ public final class FileTransferRules {
                     "sha256 must be exactly " + SHA256_HEX_LENGTH + " hexadecimal characters");
         }
         return digest.toLowerCase(Locale.ROOT);
+    }
+
+    /** Buffer size used when hashing a file from disk (64 KiB; the file is never fully loaded). */
+    public static final int DIGEST_BUFFER_BYTES = 64 * 1024;
+
+    /**
+     * Returns a new SHA-256 {@link MessageDigest}. SHA-256 is mandatory on every Java platform, so a
+     * missing algorithm is reported as an {@link IllegalStateException}.
+     */
+    public static MessageDigest newSha256() {
+        try {
+            return MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available on this Java platform", e);
+        }
+    }
+
+    /** Encodes bytes as lowercase hexadecimal (a 32-byte SHA-256 becomes 64 characters). */
+    public static String toHex(byte[] bytes) {
+        Objects.requireNonNull(bytes, "bytes must not be null");
+        return HexFormat.of().formatHex(bytes);
+    }
+
+    /**
+     * Computes the canonical lowercase SHA-256 of a file by streaming it in
+     * {@value #DIGEST_BUFFER_BYTES}-byte chunks.
+     *
+     * @throws IOException if the file cannot be read
+     */
+    public static String sha256Hex(Path file) throws IOException {
+        Objects.requireNonNull(file, "file must not be null");
+        MessageDigest digest = newSha256();
+        byte[] buffer = new byte[DIGEST_BUFFER_BYTES];
+        try (InputStream in = Files.newInputStream(file)) {
+            int n;
+            while ((n = in.read(buffer)) != -1) {
+                digest.update(buffer, 0, n);
+            }
+        }
+        return toHex(digest.digest());
     }
 
     /**

@@ -16,7 +16,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S01 | Freeze the FILE_* wire contract in `protocol.md` (docs only) | — | Completed and verified (2026-12-02; doc review only, no Maven run because C: had no free space; see S01 clarifications) |
 | ☑ | S02 | Shared `FileRecord` model + `FileTransferRules` (name/size/digest helpers) | S01 | Completed and verified (2026-12-02; shared 175/175 tests, full reactor `test-compile` OK) |
 | ☑ | S03 | Shared `FileProtocol` builders/parsers | S01, S02 | Completed and verified (2026-12-02; FileProtocolTest 161/161, shared 336/336, reactor `test-compile` OK) |
-| ☐ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Not started |
+| ☑ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Completed and verified (2026-12-02; RoomFileStoreTest 67/67 ×4 runs, shared 341/341, server 114/114; NTFS directory ATOMIC_MOVE confirmed) |
 | ☐ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Not started |
 | ☐ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Not started |
 | ☐ | S07 | Server FILE_PUT upload pipeline | S06 | Not started |
@@ -610,7 +610,26 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
    - Concurrent commits (8 threads at the limit edge) never exceed 25.
 9–10. **Integration tests:** none.
 11. **Manual:** run the test, then inspect a kept temp dir by temporarily printing the path. Do not commit the print.
-12. **Commands:** `.\mvnw.cmd -pl server -am test -Dtest=RoomFileStoreTest -Dsurefire.failIfNoSpecifiedTests=false`.
+12. **Commands:** `.\mvnw.cmd -o -pl server -am test "-Dtest=RoomFileStoreTest*" -Dsurefire.failIfNoSpecifiedTests=false`. `-am` is required, because `shared` is not installed in `~/.m2`.
+
+**S04 outcome (2026-12-02).**
+- **Files:**
+  - `server/files/RoomFileStore.java`
+  - `server/files/FileStoreException.java` (`errorCode()` + message)
+  - `RoomFileStoreTest` (67 tests)
+  - `FileTransferRules` gains the deferred `newSha256()`, `toHex(byte[])`, `sha256Hex(Path)` and `DIGEST_BUFFER_BYTES = 65536`, with 5 new tests in `FileTransferRulesTest$Digest`.
+- **API:**
+  - Constructors: `RoomFileStore(StudyLinkConfig)` and `RoomFileStore(Path dataDir, List<RoomDefinition>, int maxFilesPerRoom, long maxFileSizeBytes)`, both `throws IOException`.
+  - Upload: `StagedUpload beginUpload(roomId, name, size, sha256)`, then `StagedUpload.openOutputStream()` → `StagedUpload.verify()` → `FileRecord commit(StagedUpload)`; `StagedUpload.discard()` at any point.
+  - Queries: `List<FileRecord> list(roomId)`, `Optional<StoredFile> find(roomId, fileId)`, `int committedCount(roomId)`.
+  - `record StoredFile(FileRecord record, Path contentPath)`.
+- **Deviation — verification split from commit:**
+  - The S04 prompt listed digest re-computation as a commit step. Re-hashing up to 5 MiB under `executeIfCurrent` would hold the global registry lock, so the work is split.
+  - `StagedUpload.verify()` runs **outside locks**: close + fsync, byte count, SHA-256 re-read from disk, `bundle.json` written + fsynced. `uploadedAtEpochMs` is taken here, immediately before publication.
+  - `commit()` runs under the catalogue lock: authoritative limit, no-overwrite check, single `ATOMIC_MOVE`, catalogue insert.
+  - **S07 must call `upload.verify()` before `executeIfCurrent(binding, () -> store.commit(upload))`.**
+- **Room-ID safety:** `ConfigLoader` accepts any non-blank room ID, so the store rejects any ID not matching `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`, Windows device names (`con`, `nul`, `com1`…), and IDs that are duplicates ignoring case. The defaults `netprog`, `revision` and `workshop` pass.
+- **Atomic move:** a directory `ATOMIC_MOVE` was observed working on Windows 11 / NTFS (test `hostFileSystemSupportsAtomicDirectoryMove`). An `AtomicMoveNotSupportedException` gives `STORAGE_ERROR` with no fallback.
 13. **Done when:** all of the above pass on Windows.
 14. **Risks:**
     - Windows `ATOMIC_MOVE` on directories: verify it in a test.
