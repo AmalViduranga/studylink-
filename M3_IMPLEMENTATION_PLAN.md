@@ -15,7 +15,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 |---|---|---|---|---|
 | ☑ | S01 | Freeze the FILE_* wire contract in `protocol.md` (docs only) | — | Completed and verified (2026-12-02; doc review only, no Maven run because C: had no free space; see S01 clarifications) |
 | ☑ | S02 | Shared `FileRecord` model + `FileTransferRules` (name/size/digest helpers) | S01 | Completed and verified (2026-12-02; shared 175/175 tests, full reactor `test-compile` OK) |
-| ☐ | S03 | Shared `FileProtocol` builders/parsers | S01, S02 | Not started |
+| ☑ | S03 | Shared `FileProtocol` builders/parsers | S01, S02 | Completed and verified (2026-12-02; FileProtocolTest 161/161, shared 336/336, reactor `test-compile` OK) |
 | ☐ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Not started |
 | ☐ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Not started |
 | ☐ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Not started |
@@ -556,7 +556,27 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
    - `null` id in a BUSY error envelope round-trips (FrameCodec preserves `JsonNull`).
 9–10. **Integration tests:** none.
 11. **Manual:** none (pure logic).
-12. **Commands:** `.\mvnw.cmd -pl shared test -Dtest=FileProtocolTest`, then `clean verify`.
+12. **Commands:** `.\mvnw.cmd -o -pl shared test "-Dtest=FileProtocolTest*"`, then `.\mvnw.cmd -o -pl shared verify` and `.\mvnw.cmd -o test-compile`.
+
+**S03 outcome (2026-12-02).**
+- **Files:**
+  - `shared/protocol/FileProtocol.java`
+  - `shared/protocol/FileProtocolException.java`
+  - `shared/src/test/java/lk/studylink/shared/protocol/FileProtocolTest.java` (161 tests)
+- **Design:**
+  - The request parser returns a sealed `FileRequest` (`ListRequest` / `PutRequest` / `GetRequest` records).
+  - It throws `FrameFormatException` when the request has no valid `id`; the server then closes without a response (C1).
+  - It throws `FileProtocolException(code, requestId, message)` for every coded rejection. The server answers with `buildErrorResponse(e)`.
+  - Client response parsers return typed values. They throw `FileProtocolException` when the server replied `ok:false`, and `FrameFormatException` when the response is malformed or does not match the request.
+- **Deviations from the S03 list above:**
+  - The plan said to reuse `ChatProtocol.extractStrictLong` and `hasSupportedProtocolVersion`. I did **not** reuse them, because both are verifiably non-exact (checked with jshell on 2026-12-02):
+    - `extractStrictLong` wraps `18446744073709551617` to `1` and `2^63` to `Long.MIN_VALUE`.
+    - `hasSupportedProtocolVersion` accepts `1.0000000000000001`.
+  - `FileProtocol` therefore uses private exact `BigDecimal` checks.
+  - An integral `size` outside the `long` range is clamped by sign, so it gives `TOO_LARGE` or `INVALID_FILE` and is never wrapped. A `revision` or record number outside the range is rejected as malformed.
+  - `ChatProtocol.extractStrictString`, `buildSuccessResponse` and `buildErrorResponse` **are** reused. `ChatProtocol` itself is unchanged; this is reported to M5.
+  - `parseBinding(JsonObject, String requestId)` throws `FileProtocolException(BAD_REQUEST)`, not `FrameFormatException`, so the error can be answered with the request `id`.
+  - `readStatus` and `readErrorCode` were replaced by typed parsers plus the exception.
 13. **Done when:** tests pass and the payloads match protocol.md §3.4 exactly.
 14. **Risks:** drift from protocol.md. The tests should assert JSON text for one example of each message.
 15. **Report:** the full public API.
