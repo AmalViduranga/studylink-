@@ -229,6 +229,9 @@ class FileTransferServerUploadTest {
         final CountDownLatch arrived;
         final CountDownLatch release = new CountDownLatch(1);
 
+        /** When false, listener registration is swallowed, so only the commit-time guard can catch staleness. */
+        volatile boolean forwardListeners = true;
+
         GatedMembership(MembershipView delegate, int expectedArrivals) {
             this.delegate = delegate;
             this.arrived = new CountDownLatch(expectedArrivals);
@@ -256,7 +259,9 @@ class FileTransferServerUploadTest {
 
         @Override
         public void addInvalidationListener(BindingInvalidationListener listener) {
-            delegate.addInvalidationListener(listener);
+            if (forwardListeners) {
+                delegate.addInvalidationListener(listener);
+            }
         }
 
         @Override
@@ -575,9 +580,17 @@ class FileTransferServerUploadTest {
     class MembershipChanges {
 
         @ParameterizedTest
-        @ValueSource(strings = {"switch", "rejoin-same-room", "leave", "close-session"})
-        void bindingInvalidatedBeforeTheFinalCommitPublishesNothing(String change) throws Exception {
+        @ValueSource(strings = {"switch", "rejoin-same-room", "leave", "close-session",
+                "switch/guard-only", "rejoin-same-room/guard-only", "leave/guard-only", "close-session/guard-only"})
+        void bindingInvalidatedBeforeTheFinalCommitPublishesNothing(String scenario) throws Exception {
+            // Default: the S08 invalidation listener closes the socket at once, so the client sees the
+            // connection end without a frame (allowed by protocol.md §3.4.6).
+            // "/guard-only": listener notifications are withheld, proving that the commit-time
+            // executeIfCurrent check alone still refuses publication and answers STALE_BINDING.
+            boolean guardOnly = scenario.endsWith("/guard-only");
+            String change = scenario.replace("/guard-only", "");
             GatedMembership gate = gated(1);
+            gate.forwardListeners = !guardOnly;
             FileTransferServer s = server(gate);
             s.start();
             RoomBinding b = join("Amal", "netprog");
@@ -598,9 +611,18 @@ class FileTransferServerUploadTest {
             }
             gate.release.countDown();
 
-            JsonObject response = p.readFrameOrFail();
-            assertEquals("STALE_BINDING", errorCode(response));
-            p.assertClosedByServer();
+            if (guardOnly) {
+                JsonObject response = p.readFrameOrFail();
+                assertEquals("STALE_BINDING", errorCode(response));
+                p.assertClosedByServer();
+            } else {
+                assertEquals(1, s.cancelledTransferCount(), "the listener cancelled the upload");
+                try {
+                    assertEquals(null, FrameCodec.readFrame(p.in), "cancelled: closed without a final frame");
+                } catch (SocketException reset) {
+                    // closed by the server; a reset is equally acceptable
+                }
+            }
             assertNoLeftovers(s);
             assertEquals(List.of(), store.list("netprog"), "nothing published into the old room");
             assertEquals(List.of(), store.list("workshop"), "nothing published into the new room");

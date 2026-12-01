@@ -378,15 +378,17 @@ class FileTransferServerTest {
     class PutAndGetPlaceholders {
 
         @Test
-        void validGetAnswersUnsupportedOpAndChangesNothing() throws Exception {
-            // S07 implemented FILE_PUT (covered by FileTransferServerUploadTest); FILE_GET stays a placeholder until S08.
+        void validGetIsServedAndChangesNothing() throws Exception {
+            // S07 implemented FILE_PUT (FileTransferServerUploadTest), S08 FILE_GET (FileTransferServerDownloadTest).
             FileRecord existing = commit("netprog", "a.txt", "abc");
             FileTransferServer server = started();
             RoomBinding binding = join("Amal", "netprog");
 
-            JsonObject getResp = roundTrip(server, FileProtocol.buildGetRequest("g1", binding, existing.fileId()));
-            assertEquals("UNSUPPORTED_OP", errorCode(getResp));
-            assertEquals("g1", getResp.get("id").getAsString());
+            Peer get = connect(server);
+            get.send(FileProtocol.buildGetRequest("g1", binding, existing.fileId()));
+            assertEquals(existing, FileProtocol.parseSendingResponse(get.read(), "g1"));
+            assertEquals("abc", new String(get.in.readNBytes(3), StandardCharsets.UTF_8));
+            get.assertClosedByServer();
 
             assertEquals(List.of(existing), store.list("netprog"));
             try (var staging = Files.list(store.stagingRoot())) {

@@ -20,7 +20,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Completed and verified (2026-12-02; store tests 116 = 112 pass + 4 symlink skips (no Windows symlink privilege); junction tests pass; full reactor `verify`: shared 362, server 163, client 43) |
 | ☑ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Completed and verified (2026-12-02; FileTransferServerTest 27/27 ×6 runs; all-module `test`: shared 362, server 189 (4 symlink skips), client 43, with M5's fixed-port test excluded because a local server held 45402) |
 | ☑ | S07 | Server FILE_PUT upload pipeline | S06 | Completed and verified (2026-12-02; upload 29 + S06 27 tests ×6 runs; full reactor `verify` with no exclusions: shared 362, server 219 (4 symlink skips), client 43) |
-| ☐ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Not started |
+| ☑ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Completed and verified (2026-12-02; download/cancellation 18 + upload 33 + S06 27 = 78 tests, 6 consecutive green runs after a test-only race fix; full reactor `verify` with no exclusions: shared 362, server 241 (4 symlink skips), client 43) |
 | ☐ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Not started |
 | ☐ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Not started |
 | ☐ | S11 | Client `FileClient`: verified download | S10 | Not started |
@@ -854,6 +854,38 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 14. **Risks:** listener callbacks race with normal completion. Closing an already-finished socket must be harmless.
 15. **Report:** the public API of `FileTransferServer`.
 
+
+**S08 outcome (2026-12-02).**
+- **Files:**
+  - `FileTransferServer`: `handleGet`; `registerTransfer`, `unregisterTransfer`, `onBindingInvalidated`; the watchdog methods; `FILE_NOT_FOUND_MESSAGE`; and the package-private seam `setDownloadOutputDecorator` plus diagnostic counters.
+  - `FileTransferServerDownloadTest` (18 tests).
+  - `FileTransferServerTest`: the GET placeholder test now asserts a real download.
+  - `FileTransferServerUploadTest`: the membership-change test was extended (see below).
+- **`FILE_GET`:**
+  1. A malformed, unknown or other-room ID gets one identical `FILE_NOT_FOUND` "No such file in this room". An unknown room in the store gives `STORAGE_ERROR`.
+  2. The content is opened **before** `SENDING`. Failure gives `STORAGE_ERROR` "The host could not read the file; try again later", with no paths.
+  3. `SENDING` is flushed, then exactly `size` bytes are streamed in 64 KiB chunks through `downloadOutputDecorator.apply(socket.getOutputStream())`, then flushed.
+  4. After `SENDING`, any failure (read error, early EOF of the stored file, cancellation, watchdog, shutdown) only closes the connection; no frame is appended.
+- **Cancellation (D6):**
+  - Active transfers are tracked in a `ConcurrentHashMap<RoomBinding, Set<Socket>>`. `compute` adds to the binding's set; `computeIfPresent` removes the socket and drops the set atomically once it is empty. `FILE_LIST` is never tracked.
+  - Sequence: initial `isCurrent` → register → **re-check `isCurrent`** (stale → best-effort `STALE_BINDING`, no `READY`/`SENDING`) → dispatch → unregister in `finally`.
+  - Why no invalidation can be missed: the registry changes state under its lock and then notifies listeners after unlocking. Registration happens-before the re-check, so either the re-check sees the binding as stale, or the listener (ordered after the change) sees the registered socket.
+  - The listener is added once in `start()` (guarded by an `AtomicBoolean`) and removed in `close()`. It only closes sockets of the exact invalidated binding, catching exceptions per socket. It runs on the invalidating thread, outside the registry lock.
+  - Workers then fail their read or write and clean up (upload `discard()`, download stream closed).
+  - The final `executeIfCurrent(binding, () -> store.commit(upload))` guard is unchanged and still mandatory.
+- **Watchdog:**
+  - One daemon `ScheduledExecutorService` thread, `studylink-files-watchdog-<port>`, with a fixed-delay sweep every `clamp(ioTimeoutMs/4, 10..1000)` ms.
+  - Each active download maps its socket to an `AtomicLong` of the `System.nanoTime()` of its last successful write. The entry is created before `SENDING`, updated after `SENDING` and after every chunk, and removed in `finally`.
+  - A download with no progress for `ioTimeoutMs` (default 15 s) is removed and its socket closed, which unblocks the write. `remove(key, value)` avoids racing with a completion.
+  - No per-download tasks exist. A failing sweep is caught, so the periodic task never dies. The executor is shut down and awaited in `close()`, and `threadsTerminated()` includes it.
+- **Behaviour change for S07's tests:** when a binding is invalidated during an upload, the listener now closes the connection, so the client sees the connection end without a `STALE_BINDING` frame (allowed by §3.4.6). The S07 test now runs every scenario twice:
+  - with the real listener: no frame, cancellation counted;
+  - `/guard-only`, with listener registration withheld: the commit-time guard alone still gives `STALE_BINDING`.
+  - Both: nothing published and staging empty.
+- **Test seams and limits:**
+  - `setDownloadOutputDecorator`, package-private with the identity as default, simulates a reader that stopped reading: the write gate parks payload writes on an interruptible latch. Stalls and cancellation are therefore deterministic, independent of socket buffer sizes.
+  - `realBlockedWriteIsReleasedByTheWatchdog` (5 MiB, client receive buffer 4 KiB, no seam) self-skips when the OS buffers absorb the whole file. It ran and passed in some runs and skipped in others on this machine.
+  - A test-only race (asserting the cancellation counter before the worker-thread listener had incremented it) was fixed with `waitUntil`. No production change was needed.
 ### S09 — `ServerMain` integration
 1. **Objective:** the packaged server serves 45403.
 2. **Why:** makes the server JAR usable for end-to-end checks.

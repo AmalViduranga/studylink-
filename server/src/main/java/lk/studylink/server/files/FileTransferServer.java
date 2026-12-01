@@ -11,7 +11,9 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
+import java.nio.file.Files;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -19,17 +21,22 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.UnaryOperator;
 import lk.studylink.shared.config.StudyLinkConfig;
+import lk.studylink.shared.model.BindingInvalidationListener;
 import lk.studylink.shared.model.FileRecord;
 import lk.studylink.shared.model.MembershipView;
+import lk.studylink.shared.model.RoomBinding;
 import lk.studylink.shared.model.RoomDefinition;
 import lk.studylink.shared.protocol.ChatProtocol;
 import lk.studylink.shared.protocol.FileProtocol;
@@ -66,8 +73,11 @@ import lk.studylink.shared.protocol.FrameFormatException;
  *       error frame.</li>
  *   <li>{@link MembershipView#isCurrent} is checked, giving {@code STALE_BINDING}. The registry lock
  *       is held only inside that call, never across network or file I/O.</li>
- *   <li>Dispatch: {@code FILE_LIST} (S06) and {@code FILE_PUT} (S07, see {@code handlePut}) are
- *       implemented; {@code FILE_GET} answers {@code UNSUPPORTED_OP} until stage S08.</li>
+ *   <li>Dispatch: {@code FILE_LIST}, {@code FILE_PUT} ({@code handlePut}) and {@code FILE_GET}
+ *       ({@code handleGet}). PUT and GET sockets are registered by binding and closed by a
+ *       {@link BindingInvalidationListener} when that binding is invalidated (D6). Downloads are guarded
+ *       by a single watchdog thread ({@code studylink-files-watchdog-<port>}) that closes a socket whose
+ *       writes made no progress for the I/O timeout.</li>
  *   <li>The socket is always closed in {@code finally}.</li>
  * </ol>
  */
@@ -87,6 +97,9 @@ public final class FileTransferServer implements AutoCloseable {
 
     /** Chunk size for copying upload bytes from the socket to staging; the file is never held in memory. */
     static final int COPY_BUFFER_BYTES = 64 * 1024;
+
+    /** The single message for every {@code FILE_NOT_FOUND}, so responses never differ between cases. */
+    static final String FILE_NOT_FOUND_MESSAGE = "No such file in this room";
 
     private static final int SHUTDOWN_WAIT_MILLIS = 3_000;
     private static final int MAX_BUSY_DRAIN_BYTES = 64 * 1024;
@@ -113,6 +126,16 @@ public final class FileTransferServer implements AutoCloseable {
     private volatile ThreadPoolExecutor workers;
     private volatile Thread acceptorThread;
     private volatile Thread busyResponderThread;
+    private volatile ScheduledExecutorService watchdog;
+
+    /** Active FILE_PUT / FILE_GET sockets by their exact binding, for cancellation on invalidation (D6). */
+    private final Map<RoomBinding, Set<Socket>> activeTransfers = new ConcurrentHashMap<>();
+    /** Active downloads mapped to the System.nanoTime() of their last successful write. */
+    private final Map<Socket, AtomicLong> downloadProgress = new ConcurrentHashMap<>();
+    private final BindingInvalidationListener invalidationListener = this::onBindingInvalidated;
+    private final AtomicBoolean listenerRegistered = new AtomicBoolean(false);
+    private final AtomicInteger cancelledTransfers = new AtomicInteger();
+    private final AtomicInteger watchdogClosures = new AtomicInteger();
 
     // Package-private tuning used by tests (set before start()).
     private volatile int ioTimeoutMs = DEFAULT_IO_TIMEOUT_MS;
@@ -120,6 +143,7 @@ public final class FileTransferServer implements AutoCloseable {
     private volatile int busyDrainMs = DEFAULT_BUSY_DRAIN_MS;
     private volatile CountDownLatch busyResponderGate;
     private volatile UnaryOperator<OutputStream> stagedOutputDecorator = UnaryOperator.identity();
+    private volatile UnaryOperator<OutputStream> downloadOutputDecorator = UnaryOperator.identity();
 
     /**
      * Creates the service on the configured host and file port ({@code server.host}, {@code port.files}).
@@ -215,6 +239,14 @@ public final class FileTransferServer implements AutoCloseable {
 
             this.busyResponderThread = daemon(this::busyResponderLoop, "studylink-files-busy-" + port);
             this.acceptorThread = daemon(this::acceptLoop, "studylink-files-acceptor-" + port);
+            ScheduledExecutorService dog = Executors.newSingleThreadScheduledExecutor(
+                    runnable -> daemon(runnable, "studylink-files-watchdog-" + port));
+            long sweepMillis = Math.max(10L, Math.min(1_000L, ioTimeoutMs / 4L));
+            dog.scheduleWithFixedDelay(this::sweepStalledDownloadsSafely, sweepMillis, sweepMillis, TimeUnit.MILLISECONDS);
+            this.watchdog = dog;
+            if (listenerRegistered.compareAndSet(false, true)) {
+                membership.addInvalidationListener(invalidationListener);
+            }
 
             started.set(true);
             busyResponderThread.start();
@@ -299,6 +331,13 @@ public final class FileTransferServer implements AutoCloseable {
                     }
                 }
             }
+            if (listenerRegistered.compareAndSet(true, false)) {
+                membership.removeInvalidationListener(invalidationListener);
+            }
+            ScheduledExecutorService dog = this.watchdog;
+            if (dog != null) {
+                dog.shutdownNow();
+            }
             if (responder != null) {
                 responder.interrupt();
             }
@@ -312,6 +351,13 @@ public final class FileTransferServer implements AutoCloseable {
             if (pool != null) {
                 try {
                     pool.awaitTermination(SHUTDOWN_WAIT_MILLIS, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            if (dog != null) {
+                try {
+                    dog.awaitTermination(SHUTDOWN_WAIT_MILLIS, TimeUnit.MILLISECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -491,11 +537,30 @@ public final class FileTransferServer implements AutoCloseable {
                 return;
             }
 
-            switch (request) {
-                case FileProtocol.ListRequest list -> handleList(out, list);
-                case FileProtocol.PutRequest put -> handlePut(in, out, put);
-                case FileProtocol.GetRequest get -> send(out, FileProtocol.buildErrorResponse(get.requestId(),
-                        FileProtocol.ERR_UNSUPPORTED_OP, "FILE_GET is not available on this server yet"));
+            if (request instanceof FileProtocol.ListRequest list) {
+                handleList(out, list); // not a transfer: never tracked or cancelled
+                return;
+            }
+
+            // PUT and GET are transfers: register for cancellation on invalidation (D6), then re-check.
+            // Registration happens-before the re-check, and the registry changes state under its lock
+            // before notifying listeners outside it. So either the re-check sees the binding as stale, or
+            // the invalidation listener runs after registration and finds this socket.
+            RoomBinding binding = request.binding();
+            registerTransfer(binding, socket);
+            try {
+                if (!membership.isCurrent(binding)) {
+                    trySend(out, FileProtocol.buildErrorResponse(request.requestId(), FileProtocol.ERR_STALE_BINDING,
+                            "Room binding is no longer current"));
+                    return;
+                }
+                switch (request) {
+                    case FileProtocol.PutRequest put -> handlePut(in, out, put);
+                    case FileProtocol.GetRequest get -> handleGet(socket, out, get);
+                    case FileProtocol.ListRequest list -> throw new IllegalStateException("handled above");
+                }
+            } finally {
+                unregisterTransfer(binding, socket);
             }
         } catch (IOException e) {
             LOGGER.log(System.Logger.Level.DEBUG, "File connection ended: " + e.getMessage());
@@ -589,6 +654,147 @@ public final class FileTransferServer implements AutoCloseable {
             trySend(out, FileProtocol.buildCommittedResponse(requestId, committed.get()));
         } finally {
             upload.discard();
+        }
+    }
+
+    /**
+     * {@code FILE_GET} (protocol.md §3.4.7). Syntax and the binding check have already passed, and the
+     * socket is registered for cancellation.
+     * <ol>
+     *   <li>A malformed, unknown or other-room {@code fileId} gets one identical {@code FILE_NOT_FOUND}
+     *       response, so the existence of a file in another room is never revealed.</li>
+     *   <li>The content is opened <em>before</em> {@code SENDING}; failure gives a generic {@code STORAGE_ERROR}.</li>
+     *   <li>{@code SENDING} is flushed, then exactly {@code size} bytes are streamed in
+     *       {@value #COPY_BUFFER_BYTES}-byte chunks under the stalled-reader watchdog.</li>
+     *   <li>After {@code SENDING} no error frame is possible. A read or write failure, an early EOF of the
+     *       stored file, a watchdog timeout or a cancellation simply ends with the connection closed.</li>
+     * </ol>
+     */
+    private void handleGet(Socket socket, OutputStream out, FileProtocol.GetRequest get) throws IOException {
+        String requestId = get.requestId();
+        String roomId = get.binding().roomId();
+        Optional<RoomFileStore.StoredFile> found;
+        try {
+            found = get.hasWellFormedFileId() ? store.find(roomId, get.fileId()) : Optional.empty();
+        } catch (IllegalArgumentException unknownRoom) {
+            LOGGER.log(System.Logger.Level.WARNING, "Current binding names a room unknown to the file store: " + roomId);
+            send(out, FileProtocol.buildErrorResponse(requestId, FileProtocol.ERR_STORAGE_ERROR,
+                    "File storage is not available for this room"));
+            return;
+        }
+        if (found.isEmpty()) {
+            send(out, FileProtocol.buildErrorResponse(requestId, FileProtocol.ERR_FILE_NOT_FOUND, FILE_NOT_FOUND_MESSAGE));
+            return;
+        }
+        RoomFileStore.StoredFile stored = found.get();
+
+        InputStream content;
+        try {
+            content = Files.newInputStream(stored.contentPath());
+        } catch (IOException e) {
+            LOGGER.log(System.Logger.Level.WARNING, "Cannot open stored file " + stored.record().fileId() + ": " + e.getMessage());
+            send(out, FileProtocol.buildErrorResponse(requestId, FileProtocol.ERR_STORAGE_ERROR,
+                    "The host could not read the file; try again later"));
+            return;
+        }
+
+        long size = stored.record().size();
+        AtomicLong progress = watchdogTrack(socket);
+        try (content) {
+            send(out, FileProtocol.buildSendingResponse(requestId, stored.record()));
+            progress.set(System.nanoTime());
+            OutputStream raw = downloadOutputDecorator.apply(socket.getOutputStream());
+            byte[] buffer = new byte[COPY_BUFFER_BYTES];
+            long sent = 0L;
+            while (sent < size) {
+                int n = content.read(buffer, 0, (int) Math.min(buffer.length, size - sent));
+                if (n < 0) {
+                    LOGGER.log(System.Logger.Level.WARNING, "Stored file " + stored.record().fileId()
+                            + " ended after " + sent + " of " + size + " bytes; closing the download");
+                    return;
+                }
+                raw.write(buffer, 0, n);
+                sent += n;
+                progress.set(System.nanoTime());
+            }
+            raw.flush();
+        } catch (IOException e) {
+            // Socket closed (cancellation, watchdog, shutdown, peer gone) or a disk read error after SENDING.
+            LOGGER.log(System.Logger.Level.DEBUG, "Download " + requestId + " ended early: " + e.getMessage());
+        } finally {
+            watchdogUntrack(socket);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Active transfers and invalidation (D6)
+    // ---------------------------------------------------------------------------------------------
+
+    private void registerTransfer(RoomBinding binding, Socket socket) {
+        activeTransfers.compute(binding, (key, sockets) -> {
+            Set<Socket> set = (sockets != null) ? sockets : ConcurrentHashMap.newKeySet();
+            set.add(socket);
+            return set;
+        });
+    }
+
+    private void unregisterTransfer(RoomBinding binding, Socket socket) {
+        // computeIfPresent is atomic per key, so an empty set is never removed while another
+        // connection is adding to it.
+        activeTransfers.computeIfPresent(binding, (key, sockets) -> {
+            sockets.remove(socket);
+            return sockets.isEmpty() ? null : sockets;
+        });
+    }
+
+    /**
+     * Invalidation listener. It runs on the thread that changed membership, outside the registry lock.
+     * It only closes the sockets registered under exactly {@code invalidated}, including its revision.
+     * Workers notice the closed socket, abort, and clean up in their own {@code finally} blocks.
+     */
+    private void onBindingInvalidated(RoomBinding invalidated) {
+        Set<Socket> sockets = activeTransfers.get(invalidated);
+        if (sockets == null) {
+            return;
+        }
+        for (Socket socket : sockets) {
+            try {
+                socket.close();
+                cancelledTransfers.incrementAndGet();
+            } catch (IOException | RuntimeException e) {
+                LOGGER.log(System.Logger.Level.DEBUG, "Closing a cancelled transfer failed: " + e.getMessage());
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Stalled-download watchdog
+    // ---------------------------------------------------------------------------------------------
+
+    private AtomicLong watchdogTrack(Socket socket) {
+        AtomicLong progress = new AtomicLong(System.nanoTime());
+        downloadProgress.put(socket, progress);
+        return progress;
+    }
+
+    private void watchdogUntrack(Socket socket) {
+        downloadProgress.remove(socket);
+    }
+
+    /**
+     * Periodic sweep on the single watchdog thread. It closes any download whose last successful write
+     * is older than the I/O timeout. A blocking socket write has no timeout of its own; closing the
+     * socket unblocks it.
+     */
+    private void sweepStalledDownloads() {
+        long limitNanos = TimeUnit.MILLISECONDS.toNanos(ioTimeoutMs);
+        long now = System.nanoTime();
+        for (Map.Entry<Socket, AtomicLong> entry : downloadProgress.entrySet()) {
+            if (now - entry.getValue().get() > limitNanos && downloadProgress.remove(entry.getKey(), entry.getValue())) {
+                LOGGER.log(System.Logger.Level.WARNING, "Closing a stalled download (no progress for " + ioTimeoutMs + " ms)");
+                closeQuietly(entry.getKey());
+                watchdogClosures.incrementAndGet();
+            }
         }
     }
 
@@ -717,6 +923,46 @@ public final class FileTransferServer implements AutoCloseable {
         this.stagedOutputDecorator = Objects.requireNonNull(decorator, "decorator must not be null");
     }
 
+    /**
+     * Wraps the socket stream used for download payload bytes, so tests can simulate a client that
+     * stops reading (a write that blocks). Production code always uses the identity.
+     */
+    void setDownloadOutputDecorator(UnaryOperator<OutputStream> decorator) {
+        requireNotStarted();
+        this.downloadOutputDecorator = Objects.requireNonNull(decorator, "decorator must not be null");
+    }
+
+    /** Number of sockets currently registered as active transfers, across all bindings. */
+    int activeTransferCount() {
+        return activeTransfers.values().stream().mapToInt(Set::size).sum();
+    }
+
+    /** Number of distinct bindings with at least one registered transfer. */
+    int trackedBindingCount() {
+        return activeTransfers.size();
+    }
+
+    int activeDownloadCount() {
+        return downloadProgress.size();
+    }
+
+    int cancelledTransferCount() {
+        return cancelledTransfers.get();
+    }
+
+    int watchdogClosureCount() {
+        return watchdogClosures.get();
+    }
+
+    private void sweepStalledDownloadsSafely() {
+        try {
+            sweepStalledDownloads();
+        } catch (RuntimeException e) {
+            // A failing sweep must never cancel the periodic task.
+            LOGGER.log(System.Logger.Level.WARNING, "Download watchdog sweep failed", e);
+        }
+    }
+
     int activeWorkerCount() {
         ThreadPoolExecutor pool = workers;
         return pool == null ? 0 : pool.getActiveCount();
@@ -738,7 +984,8 @@ public final class FileTransferServer implements AutoCloseable {
         Thread responder = busyResponderThread;
         return (pool == null || pool.isTerminated())
                 && (acceptor == null || !acceptor.isAlive())
-                && (responder == null || !responder.isAlive());
+                && (responder == null || !responder.isAlive())
+                && (watchdog == null || watchdog.isTerminated());
     }
 
     // ---------------------------------------------------------------------------------------------
