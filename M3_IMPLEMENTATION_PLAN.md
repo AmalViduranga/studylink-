@@ -25,7 +25,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Completed and verified (2026-12-02; FileClientTest 38 + FileClientIntegrationTest 6 = 44 tests ×5 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 87) |
 | ☑ | S11 | Client `FileClient`: verified download | S10 | Completed and verified (2026-12-02; FileClientTest 57 + FileClientIntegrationTest 10 = 67 tests ×5 runs; all-module `test`: shared 362, server 242 (4 symlink skips), client 110, with M5 fixed-port test excluded because a local server PID 14120 held 45402; full `verify` ran but failed only on that test; JARs not repackaged; the S12 full `verify` (no exclusions) later covered S11 too and repackaged both JARs) |
 | ☑ | S12 | Swing `SharedFilesPanel` (standalone) | S11 | Completed and verified (2026-12-02; SharedFilesPanelTest 12 + FileClient list-cancel 1, client file/UI tests 80 ×4 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 123; JARs repackaged, check-config OK) |
-| ☐ | S13 | `StarterFrame` integration + room-binding sync/cancellation | S09, S12 | Not started |
+| ☑ | S13 | `StarterFrame` integration + room-binding sync/cancellation | S09, S12 | Completed and verified (2026-12-02; SharedFilesRoomSyncTest 6 incl. a real StarterFrame test, with SharedFilesPanelTest + RoomLifecyclePanelTest 28 ×4 runs; full reactor `verify` with no exclusions: shared 362, server 243 (5 skips: 4 symlink + 1 environment-dependent watchdog self-skip), client 129; JARs repackaged, check-config OK) |
 | ☐ | S14 | Acceptance tests (T07/T08/T10/T12), evidence & docs status | S13 | Not started |
 
 Critical path: S01 → S02 → S03 → S04 → S05 → S06 → S07 → S08 → S09/S10 → S11 → S12 → S13 → S14.
@@ -1161,6 +1161,36 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 13. **Done when:** the manual scenario passes and all tests are green.
 14. **Risks:** `StarterFrame` is M1's file. Keep the edit small and report it.
 15. **Report:** the forwardable note for M1.
+
+**S13 outcome (2026-12-02).**
+- **Files:**
+  - New `client/ui/SharedFilesRoomSync.java`: package-private coordinator, headless-testable.
+  - `client/ui/StarterFrame.java`: the tab, one call in the existing timer, `dispose` in cleanup, and accessors `sharedFilesPanel()` (public) plus `sharedFilesSync()` / `tabTitles()` (package-private).
+  - `client/ui/SharedFilesPanel.java`: package-private `attachedBinding()` only.
+  - Test: `SharedFilesRoomSyncTest` (6).
+  - No change to `RoomLifecyclePanel`, `RoomClient`, chat, discovery, the server or the protocol.
+- **Panel and tab:** one `SharedFilesPanel` per `StarterFrame`, created in the constructor and added as the tab **"Shared Files"** right after the existing room/discovery/chat tab.
+- **Sync:** the **existing** 250 ms `presenceSyncTimer` (EDT) now also calls `sharedFilesSync.sync()` after the presence sync. There is no new timer or listener. The timer returns early once cleanup has started.
+  - The visible binding is `roomLifecyclePanel.isConnectedInUi() ? roomLifecyclePanel.currentBinding() : Optional.empty()`.
+  - Only a **change** from the last binding seen acts:
+    - a non-null binding → `attachRoom(FileClient.forRoomClient(roomClient, config), binding, displayName)`, where `displayName` comes from `roomLifecyclePanel.listedRooms()` (falling back to the room ID);
+    - `null` (leave, disconnect or lost session) → `detachRoom()`.
+  - A room switch is a different binding, so the panel cancels the old room's transfers and listings and discards stale results (S12).
+  - If `forRoomClient` throws because the control connection already closed, nothing is attached; the next tick retries once the room panel catches up.
+  - The panel is never disposed by sync.
+- **Endpoint:** `FileClient.forRoomClient` uses the `RoomClient`'s control host and the `HELLO`-advertised `filesTcp`, falling back to `config.filesPort()`. Tests prove the advertised (ephemeral) files port is the one used.
+- **Cleanup:** `StarterFrame.cleanupRoomResources()` (guarded by an `AtomicBoolean`, run from `dispose()` and the window listeners) now ends its `finally` chain with `sharedFilesPanel.dispose()`. That cancels transfers and listings and stops both executors. It is idempotent.
+- **Tests (`SharedFilesRoomSyncTest`):**
+  1. Join → attach with the room's display name, and `FILE_LIST` reaches the advertised port; 5 repeated syncs → still 1 attach and 0 detaches.
+  2. Switch → re-attach with the new binding and title; an upload lands in the new room.
+  3. Leave → exactly one detach and no old files visible; rejoin reuses the panel; disconnect → detach and actions disabled.
+  4. Lost session (room server closed) → detach once the room panel shows Disconnected.
+  5. A binding without a live connection never attaches.
+  6. **A real `StarterFrame`** (guarded by `assumeFalse(isHeadless())`, as in `RoomLifecyclePanelTest`): exactly one "Shared Files" tab; the timer attaches, follows a switch and detaches on leave; disposing twice stops the panel's threads.
+- **Limitations:**
+  - Up to 250 ms lag between a room change in the room panel and the tab following it. The server already rejects or aborts stale transfers (S08), and the client re-checks bindings (S10/S11).
+  - The tab title is a plain label, with no badge for active transfers.
+
 
 ### S14 — Acceptance tests, evidence and docs
 1. **Objective:** prove T07, T08, T10 and T12 (the M3 parts) and update the status docs.

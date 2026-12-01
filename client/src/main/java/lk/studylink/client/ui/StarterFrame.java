@@ -54,6 +54,9 @@ public final class StarterFrame extends JFrame {
     private final ChatPanel chatPanel;
     private final DiscoveryConnectionPanel discoveryConnectionPanel;
     private final PresenceRosterPanel presenceRosterPanel;
+    private final SharedFilesPanel sharedFilesPanel;
+    private final SharedFilesRoomSync sharedFilesSync;
+    private final JTabbedPane tabs;
     private final Timer presenceSyncTimer;
     private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
     private RoomBinding lastObservedBinding = null;
@@ -112,7 +115,23 @@ public final class StarterFrame extends JFrame {
             roomLifecyclePanel.portField().setText(Integer.toString(endpoint.port()));
             roomLifecyclePanel.displayNameField().requestFocusInWindow();
         });
-        this.presenceSyncTimer = new Timer(250, e -> syncPresenceWithRoomState(config, roomClient));
+        // M3 S13: one Shared Files panel for the window's lifetime, kept in step with the joined room by
+        // the same 250 ms room-sync timer as presence (no extra timer).
+        this.sharedFilesPanel = new SharedFilesPanel();
+        this.sharedFilesSync = new SharedFilesRoomSync(
+                sharedFilesPanel,
+                roomClient,
+                config,
+                () -> roomLifecyclePanel.isConnectedInUi() ? roomLifecyclePanel.currentBinding() : java.util.Optional.empty(),
+                roomLifecyclePanel::listedRooms
+        );
+        this.presenceSyncTimer = new Timer(250, e -> {
+            if (cleanedUp.get()) {
+                return;
+            }
+            syncPresenceWithRoomState(config, roomClient);
+            sharedFilesSync.sync();
+        });
         this.presenceSyncTimer.start();
 
         addWindowListener(new WindowAdapter() {
@@ -167,8 +186,9 @@ public final class StarterFrame extends JFrame {
         workspaceSplit.setContinuousLayout(true);
         workspaceSplit.setBorder(BorderFactory.createEmptyBorder());
 
-        JTabbedPane tabs = new JTabbedPane();
+        this.tabs = new JTabbedPane();
         tabs.addTab("Room Session, Discovery & Live Chat (M1 + M2 + M5)", workspaceSplit);
+        tabs.addTab("Shared Files", sharedFilesPanel);
         tabs.addTab("Configuration & Service Endpoints", buildOverviewTab(config, configSource));
         root.add(tabs, BorderLayout.CENTER);
 
@@ -213,6 +233,27 @@ public final class StarterFrame extends JFrame {
         return presenceRosterPanel;
     }
 
+    /**
+     * Returns the embedded {@link SharedFilesPanel} (M3 Shared Files tab).
+     */
+    public SharedFilesPanel sharedFilesPanel() {
+        return sharedFilesPanel;
+    }
+
+    /** Package-private: the room-to-files synchronizer driven by the room-sync timer. */
+    SharedFilesRoomSync sharedFilesSync() {
+        return sharedFilesSync;
+    }
+
+    /** Package-private: titles of the window's tabs, in order. */
+    java.util.List<String> tabTitles() {
+        java.util.List<String> titles = new java.util.ArrayList<>();
+        for (int i = 0; i < tabs.getTabCount(); i++) {
+            titles.add(tabs.getTitleAt(i));
+        }
+        return titles;
+    }
+
     @Override
     public void dispose() {
         cleanupRoomResources();
@@ -254,7 +295,11 @@ public final class StarterFrame extends JFrame {
                     try {
                         presenceRosterPanel.dispose();
                     } finally {
-                        chatPanel.dispose();
+                        try {
+                            chatPanel.dispose();
+                        } finally {
+                            sharedFilesPanel.dispose(); // cancels transfers and listings, stops its threads
+                        }
                     }
                 }
             }

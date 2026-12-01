@@ -776,6 +776,11 @@ public final class SharedFilesPanel extends JPanel {
     // Test support (package-private, read on the EDT)
     // ---------------------------------------------------------------------------------------------
 
+    /** The binding the panel is attached to, or {@code null} when detached. */
+    RoomBinding attachedBinding() {
+        return activeBinding;
+    }
+
     List<FileRecord> listedFiles() {
         return tableModel.files();
     }
