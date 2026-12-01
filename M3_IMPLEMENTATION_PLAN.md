@@ -13,7 +13,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 
 | ☐/☑ | Stage | Title | Depends on | Status |
 |---|---|---|---|---|
-| ☐ | S01 | Freeze the FILE_* wire contract in `protocol.md` (docs only) | — | Not started |
+| ☑ | S01 | Freeze the FILE_* wire contract in `protocol.md` (docs only) | — | Completed and verified (2026-12-02; doc review only, no Maven run because C: had no free space; see S01 clarifications) |
 | ☐ | S02 | Shared `FileRecord` model + `FileTransferRules` (name/size/digest helpers) | S01 | Not started |
 | ☐ | S03 | Shared `FileProtocol` builders/parsers | S01, S02 | Not started |
 | ☐ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Not started |
@@ -457,6 +457,31 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 13. **Done when:** §3.4 fully specifies all three operations, the codes are listed, and the user has the summary to forward to M1/M5.
 14. **Risks:** a team member may disagree. Additive codes keep it backward-compatible.
 15. **Report:** the forwardable summary of contract decisions.
+
+**S01 outcome and clarifications (2026-12-02).** `protocol.md` §3.4.1–§3.4.10 is now the authoritative contract. Where it is more precise than D1–D4 above, **protocol.md wins**. The clarifications it adds:
+- **C1 Missing or invalid request `id`:** the server closes the connection **without a response**, matching `RoomControlServer` and `ChatServer`. `id:null` is used **only** for `BUSY`. The S06 test "missing `id` → correct codes" therefore means "connection closed, no frame".
+- **C2 `fileId` field:** a missing or non-string value gives `BAD_REQUEST`. A string that does not match the D4 regex gives `FILE_NOT_FOUND`, the same as an unknown ID or another room's ID.
+- **C3 Name rules** (in addition to R17): at least one character must come before `.pdf`/`.txt` (`.pdf` alone is rejected). Control characters are `Character.isISOControl`. Unpaired surrogates give `INVALID_FILE`. The name is never trimmed or rewritten.
+- **C4 Check order.** Envelope (`id` → `v` → `op` → `data` → known op, the same as `ChatServer`), then:
+  - `FILE_PUT`: syntax (`BAD_REQUEST`) → name (`INVALID_FILE`) → size (`INVALID_FILE`/`TOO_LARGE`) → `STALE_BINDING` → soft `ROOM_FILE_LIMIT` → `READY`.
+  - `FILE_GET`: syntax → `STALE_BINDING` → `FILE_NOT_FOUND` → `STORAGE_ERROR` (open failure) → `SENDING`.
+- **C5 Response shapes:**
+  - `FILE_LIST` success has **no** `status` field: `data = {roomId, files[]}`.
+  - `READY`: `data = {status}`. `COMMITTED` and `SENDING`: `data = {status, file}`.
+  - `files` is never `null`. The list is sorted by `uploadedAtEpochMs`, then `fileId`.
+- **C6 Timeouts:**
+  - If the 15 s inactivity timeout expires before the request frame arrives, the server closes without a response.
+  - During an upload payload it gives a best-effort `INVALID_FILE` (stalled). A truncated upload also gives a best-effort `INVALID_FILE`.
+  - The server MAY close a download whose reader has stalled. S08 must make sure a non-reading client cannot pin a worker forever: blocking writes have no timeout, so use a watchdog or close the socket on invalidation and at the deadline.
+- **C7 Uncertain upload outcome:** no final frame after `READY` → the client reports "interrupted" and refreshes `FILE_LIST` before retrying (SRS §6.4).
+- **C8 Request IDs:** clients send IDs without surrounding whitespace, so either echo convention (M1 echoes verbatim; `ChatProtocol.extractValidRequestId` trims) produces identical bytes.
+- **C9 Binding layout:** flat `sessionId`/`roomId`/`revision` inside `data`, the TCP convention used by M5 `SUBSCRIBE`. Note that M2's UDP `HEARTBEAT` uses a nested `"binding"` object instead. Both conventions exist in the repository; M3 follows the TCP stream one.
+- **Verification performed:**
+  - All 13 JSON examples in §3.4 were parsed with Python `json`.
+  - File-record field sets, `fileId` regex and hex digests were checked programmatically.
+  - Every §3.4 example frame is ≤ 488 bytes, well under the 16,384-byte frame limit.
+  - The §3.2 codes were preserved, with `FILE_NOT_FOUND` and `STORAGE_ERROR` added.
+  - `.\mvnw.cmd -q -pl shared test` was **not** run: C: had 0 MB free and the user forbade Maven. No Java changed.
 
 ### S02 — Shared `FileRecord` + `FileTransferRules`
 1. **Objective:** pure, reusable validation and model types.
