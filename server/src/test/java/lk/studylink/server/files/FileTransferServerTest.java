@@ -378,17 +378,11 @@ class FileTransferServerTest {
     class PutAndGetPlaceholders {
 
         @Test
-        void validPutAndGetAnswerUnsupportedOpAndChangeNothing() throws Exception {
+        void validGetAnswersUnsupportedOpAndChangesNothing() throws Exception {
+            // S07 implemented FILE_PUT (covered by FileTransferServerUploadTest); FILE_GET stays a placeholder until S08.
             FileRecord existing = commit("netprog", "a.txt", "abc");
             FileTransferServer server = started();
             RoomBinding binding = join("Amal", "netprog");
-
-            Peer put = connect(server);
-            put.send(FileProtocol.buildPutRequest("u1", binding, "new.pdf", 3, sha("xyz".getBytes(StandardCharsets.UTF_8))));
-            JsonObject putResp = put.read();
-            assertEquals("UNSUPPORTED_OP", errorCode(putResp));
-            assertEquals("u1", putResp.get("id").getAsString());
-            put.assertClosedByServer();
 
             JsonObject getResp = roundTrip(server, FileProtocol.buildGetRequest("g1", binding, existing.fileId()));
             assertEquals("UNSUPPORTED_OP", errorCode(getResp));

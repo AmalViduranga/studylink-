@@ -13,6 +13,7 @@ import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
@@ -25,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.UnaryOperator;
 import lk.studylink.shared.config.StudyLinkConfig;
 import lk.studylink.shared.model.FileRecord;
 import lk.studylink.shared.model.MembershipView;
@@ -64,8 +66,8 @@ import lk.studylink.shared.protocol.FrameFormatException;
  *       error frame.</li>
  *   <li>{@link MembershipView#isCurrent} is checked, giving {@code STALE_BINDING}. The registry lock
  *       is held only inside that call, never across network or file I/O.</li>
- *   <li>Dispatch: {@code FILE_LIST} is implemented; {@code FILE_PUT} and {@code FILE_GET} answer
- *       {@code UNSUPPORTED_OP} until stages S07 and S08.</li>
+ *   <li>Dispatch: {@code FILE_LIST} (S06) and {@code FILE_PUT} (S07, see {@code handlePut}) are
+ *       implemented; {@code FILE_GET} answers {@code UNSUPPORTED_OP} until stage S08.</li>
  *   <li>The socket is always closed in {@code finally}.</li>
  * </ol>
  */
@@ -82,6 +84,9 @@ public final class FileTransferServer implements AutoCloseable {
 
     /** Default time the BUSY responder drains a rejected client after shutting down output. */
     static final int DEFAULT_BUSY_DRAIN_MS = 500;
+
+    /** Chunk size for copying upload bytes from the socket to staging; the file is never held in memory. */
+    static final int COPY_BUFFER_BYTES = 64 * 1024;
 
     private static final int SHUTDOWN_WAIT_MILLIS = 3_000;
     private static final int MAX_BUSY_DRAIN_BYTES = 64 * 1024;
@@ -114,6 +119,7 @@ public final class FileTransferServer implements AutoCloseable {
     private volatile int busyReadTimeoutMs = DEFAULT_BUSY_READ_TIMEOUT_MS;
     private volatile int busyDrainMs = DEFAULT_BUSY_DRAIN_MS;
     private volatile CountDownLatch busyResponderGate;
+    private volatile UnaryOperator<OutputStream> stagedOutputDecorator = UnaryOperator.identity();
 
     /**
      * Creates the service on the configured host and file port ({@code server.host}, {@code port.files}).
@@ -487,8 +493,7 @@ public final class FileTransferServer implements AutoCloseable {
 
             switch (request) {
                 case FileProtocol.ListRequest list -> handleList(out, list);
-                case FileProtocol.PutRequest put -> send(out, FileProtocol.buildErrorResponse(put.requestId(),
-                        FileProtocol.ERR_UNSUPPORTED_OP, "FILE_PUT is not available on this server yet"));
+                case FileProtocol.PutRequest put -> handlePut(in, out, put);
                 case FileProtocol.GetRequest get -> send(out, FileProtocol.buildErrorResponse(get.requestId(),
                         FileProtocol.ERR_UNSUPPORTED_OP, "FILE_GET is not available on this server yet"));
             }
@@ -511,6 +516,170 @@ public final class FileTransferServer implements AutoCloseable {
             return;
         }
         send(out, FileProtocol.buildListResponse(request.requestId(), roomId, files));
+    }
+
+    /**
+     * {@code FILE_PUT} (protocol.md §3.4.6). The envelope, name, size, digest format and the first
+     * {@code isCurrent} check have already passed.
+     * <ol>
+     *   <li>Soft room-limit check, then {@code beginUpload}. Any failure is answered instead of {@code READY}.</li>
+     *   <li>Send and flush {@code READY}.</li>
+     *   <li>Copy exactly {@code size} raw bytes from the <em>unbuffered</em> socket stream to the staged file
+     *       in {@value #COPY_BUFFER_BYTES}-byte chunks. Network failures and disk failures are told apart.</li>
+     *   <li>{@code verify()} runs outside every lock (byte count, SHA-256 re-read, {@code bundle.json}).</li>
+     *   <li>{@code executeIfCurrent(binding, () -> store.commit(upload))}: the binding is re-checked under the
+     *       membership guard and the commit is atomic. An empty result means {@code STALE_BINDING}.</li>
+     *   <li>Send {@code COMMITTED}.</li>
+     * </ol>
+     * {@link RoomFileStore.StagedUpload#discard()} always runs in {@code finally}; after a commit it does nothing.
+     */
+    private void handlePut(InputStream in, OutputStream out, FileProtocol.PutRequest put) throws IOException {
+        String requestId = put.requestId();
+        String roomId = put.binding().roomId();
+
+        RoomFileStore.StagedUpload upload;
+        try {
+            if (store.committedCount(roomId) >= store.maxFilesPerRoom()) {
+                send(out, FileProtocol.buildErrorResponse(requestId, FileProtocol.ERR_ROOM_FILE_LIMIT,
+                        "Room already holds the maximum of " + store.maxFilesPerRoom() + " files"));
+                return;
+            }
+            upload = store.beginUpload(roomId, put.name(), put.size(), put.sha256());
+        } catch (IllegalArgumentException unknownRoom) {
+            LOGGER.log(System.Logger.Level.WARNING, "Current binding names a room unknown to the file store: " + roomId);
+            send(out, FileProtocol.buildErrorResponse(requestId, FileProtocol.ERR_STORAGE_ERROR,
+                    "File storage is not available for this room"));
+            return;
+        } catch (FileStoreException e) {
+            send(out, storeError(requestId, e));
+            return;
+        }
+
+        try {
+            send(out, FileProtocol.buildReadyResponse(requestId));
+            TransferOutcome outcome = receiveRawBytes(in, upload, put.size());
+            if (outcome.failure() != null) {
+                if (outcome.failure().responseCode() != null) {
+                    trySend(out, FileProtocol.buildErrorResponse(requestId, outcome.failure().responseCode(),
+                            outcome.failure().message()));
+                }
+                LOGGER.log(System.Logger.Level.DEBUG, "Upload " + requestId + " failed: " + outcome.failure().message());
+                return;
+            }
+
+            try {
+                upload.verify();
+            } catch (FileStoreException e) {
+                trySend(out, storeError(requestId, e));
+                return;
+            }
+
+            Optional<FileRecord> committed;
+            try {
+                committed = membership.executeIfCurrent(put.binding(), () -> store.commit(upload));
+            } catch (FileStoreException e) {
+                trySend(out, storeError(requestId, e));
+                return;
+            }
+            if (committed.isEmpty()) {
+                trySend(out, FileProtocol.buildErrorResponse(requestId, FileProtocol.ERR_STALE_BINDING,
+                        "Room binding changed before the upload could be published"));
+                return;
+            }
+            trySend(out, FileProtocol.buildCommittedResponse(requestId, committed.get()));
+        } finally {
+            upload.discard();
+        }
+    }
+
+    /** Why a raw-byte transfer failed. {@code responseCode} is {@code null} when the connection is unusable. */
+    private record TransferFailure(String responseCode, String message) {
+    }
+
+    private record TransferOutcome(long received, TransferFailure failure) {
+    }
+
+    /**
+     * Copies exactly {@code size} bytes from the socket to the staged file, never reading past {@code size}.
+     * <ul>
+     *   <li>EOF before {@code size} bytes: {@code INVALID_FILE} ("Upload truncated after N of M bytes").</li>
+     *   <li>Socket read timeout: {@code INVALID_FILE} ("Upload truncated or stalled after N of M bytes").</li>
+     *   <li>Other socket read failure (reset or abort): the connection is unusable, so no response is sent.</li>
+     *   <li>Failure creating, writing or closing the staged file: {@code STORAGE_ERROR}.</li>
+     * </ul>
+     */
+    private TransferOutcome receiveRawBytes(InputStream in, RoomFileStore.StagedUpload upload, long size) {
+        OutputStream disk;
+        try {
+            disk = stagedOutputDecorator.apply(upload.openOutputStream());
+        } catch (FileStoreException e) {
+            return new TransferOutcome(0L, new TransferFailure(e.errorCode(), e.getMessage()));
+        }
+        TransferFailure storageFailure = null;
+        byte[] buffer = new byte[COPY_BUFFER_BYTES];
+        long received = 0L;
+        while (received < size) {
+            int want = (int) Math.min(buffer.length, size - received);
+            int n;
+            try {
+                n = in.read(buffer, 0, want);
+            } catch (SocketTimeoutException e) {
+                return new TransferOutcome(received, storageFailure != null ? storageFailure
+                        : new TransferFailure(FileProtocol.ERR_INVALID_FILE,
+                                "Upload truncated or stalled after " + received + " of " + size + " bytes"));
+            } catch (IOException e) {
+                return new TransferOutcome(received, new TransferFailure(null,
+                        "Connection failed after " + received + " of " + size + " bytes: " + e.getMessage()));
+            }
+            if (n < 0) {
+                return new TransferOutcome(received, storageFailure != null ? storageFailure
+                        : new TransferFailure(FileProtocol.ERR_INVALID_FILE,
+                                "Upload truncated after " + received + " of " + size + " bytes"));
+            }
+            if (storageFailure == null) {
+                try {
+                    disk.write(buffer, 0, n);
+                } catch (IOException e) {
+                    // Keep reading (and discarding) the rest of the declared bytes, bounded by size and the
+                    // inactivity timeout, so that the error frame is not lost to a TCP reset caused by
+                    // closing with unread data.
+                    LOGGER.log(System.Logger.Level.WARNING, "Staging write failed: " + e.getMessage());
+                    storageFailure = new TransferFailure(FileProtocol.ERR_STORAGE_ERROR,
+                            "Could not write the upload to storage");
+                }
+            }
+            received += n;
+        }
+        if (storageFailure != null) {
+            return new TransferOutcome(received, storageFailure);
+        }
+        try {
+            disk.close(); // flushes and fsyncs the staged content
+        } catch (IOException e) {
+            LOGGER.log(System.Logger.Level.WARNING, "Staging close failed: " + e.getMessage());
+            return new TransferOutcome(received, new TransferFailure(FileProtocol.ERR_STORAGE_ERROR,
+                    "Could not write the upload to storage"));
+        }
+        return new TransferOutcome(received, null);
+    }
+
+    /** Maps a store failure to its protocol error. {@code STORAGE_ERROR} messages may contain host paths and are replaced. */
+    private static JsonObject storeError(String requestId, FileStoreException e) {
+        if (FileProtocol.ERR_STORAGE_ERROR.equals(e.errorCode())) {
+            LOGGER.log(System.Logger.Level.WARNING, "File storage failure: " + e.getMessage());
+            return FileProtocol.buildErrorResponse(requestId, FileProtocol.ERR_STORAGE_ERROR,
+                    "The host could not store the file; try again later");
+        }
+        return FileProtocol.buildErrorResponse(requestId, e.errorCode(), e.getMessage());
+    }
+
+    /** Best-effort send: after {@code READY} the peer may already be gone. */
+    private static void trySend(OutputStream out, JsonObject response) {
+        try {
+            send(out, response);
+        } catch (IOException e) {
+            LOGGER.log(System.Logger.Level.DEBUG, "Could not deliver response: " + e.getMessage());
+        }
     }
 
     private static void send(OutputStream out, JsonObject response) throws IOException {
@@ -537,6 +706,15 @@ public final class FileTransferServer implements AutoCloseable {
     void setBusyResponderGate(CountDownLatch gate) {
         requireNotStarted();
         this.busyResponderGate = gate;
+    }
+
+    /**
+     * Wraps the staged-content stream of each upload, so tests can simulate a disk failure while
+     * streaming. Production code always uses the identity.
+     */
+    void setStagedOutputDecorator(UnaryOperator<OutputStream> decorator) {
+        requireNotStarted();
+        this.stagedOutputDecorator = Objects.requireNonNull(decorator, "decorator must not be null");
     }
 
     int activeWorkerCount() {

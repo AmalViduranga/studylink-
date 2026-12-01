@@ -19,7 +19,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Completed and verified (2026-12-02; RoomFileStoreTest 67/67 ×4 runs, shared 341/341, server 114/114; NTFS directory ATOMIC_MOVE confirmed) |
 | ☑ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Completed and verified (2026-12-02; store tests 116 = 112 pass + 4 symlink skips (no Windows symlink privilege); junction tests pass; full reactor `verify`: shared 362, server 163, client 43) |
 | ☑ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Completed and verified (2026-12-02; FileTransferServerTest 27/27 ×6 runs; all-module `test`: shared 362, server 189 (4 symlink skips), client 43, with M5's fixed-port test excluded because a local server held 45402) |
-| ☐ | S07 | Server FILE_PUT upload pipeline | S06 | Not started |
+| ☑ | S07 | Server FILE_PUT upload pipeline | S06 | Completed and verified (2026-12-02; upload 29 + S06 27 tests ×6 runs; full reactor `verify` with no exclusions: shared 362, server 219 (4 symlink skips), client 43) |
 | ☐ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Not started |
 | ☐ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Not started |
 | ☐ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Not started |
@@ -792,10 +792,43 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
    - 26th upload → `ROOM_FILE_LIMIT`.
    - Two parallel uploads both commit.
 11. **Manual:** tests only until S09/S10.
-12. **Commands:** narrow test, then `clean verify`.
+12. **Commands:** `.\mvnw.cmd -o -pl server -am test "-Dtest=FileTransferServerUploadTest*,FileTransferServerTest*" -Dsurefire.failIfNoSpecifiedTests=false`, then `.\mvnw.cmd -o verify`.
 13. **Done when:** all pass, and the staging directory is empty after every test.
 14. **Risks:** the commit's duration under the registry lock. Assert it is just a move plus an insert.
 15. **Report:** the exact error-message texts used.
+
+**S07 outcome (2026-12-02).**
+- **Files:**
+  - `FileTransferServer`: `handlePut`, `receiveRawBytes`, `storeError`, `trySend`, `COPY_BUFFER_BYTES = 65536`, and the package-private `setStagedOutputDecorator` test seam.
+  - `FileTransferServerUploadTest` (29 tests).
+  - `FileTransferServerTest`: the PUT half of the S06 placeholder test was removed, because PUT is now real; the GET half and its "store unchanged" assertion are kept.
+- **Flow:**
+  1. Parse, then `isCurrent` (S06).
+  2. Soft limit check `committedCount >= maxFilesPerRoom` → `ROOM_FILE_LIMIT`.
+  3. `beginUpload`. A `FileStoreException` is mapped to its code. These checks send no `READY`, and nothing is staged for a limit error.
+  4. Send and flush `READY`.
+  5. Copy exactly `size` bytes from the **unbuffered** socket stream in 64 KiB chunks; nothing is read past `size`.
+  6. `verify()` runs outside locks.
+  7. `membership.executeIfCurrent(binding, () -> store.commit(upload))`; `E` is inferred as `FileStoreException`.
+  8. An empty result → `STALE_BINDING` ("Room binding changed before the upload could be published"). `FileStoreException` → its code. Success → `COMMITTED`.
+  9. `upload.discard()` always runs in `finally`.
+- **Error texts:**
+
+  | Situation | Response |
+  |---|---|
+  | EOF before `size` | `INVALID_FILE` "Upload truncated after N of M bytes" |
+  | Socket timeout | `INVALID_FILE` "Upload truncated or stalled after N of M bytes" |
+  | Other socket read failure | No response (connection unusable) |
+  | Staging write or close failure | `STORAGE_ERROR` "Could not write the upload to storage" |
+  | `verify()` failure | The store's code and text ("Upload truncated after…", "Upload exceeded…", "SHA-256 mismatch") |
+  | Any other `STORAGE_ERROR` from the store | Generic "The host could not store the file; try again later" (the store's text may contain host paths; it is logged instead) |
+
+  Error frames after `READY` are best-effort (`trySend`).
+- **Deviation / addition:** after a disk write failure, the server **keeps reading and discarding** the remaining declared bytes, still bounded by `size` and the per-read timeout, before replying `STORAGE_ERROR`. Otherwise closing with unread data causes a TCP reset that can destroy the error frame on Windows. There is no deviation from D5 or D7. D6 (abort on invalidation during streaming) remains S08; until then, invalidation is caught at the guarded commit.
+- **Deterministic tests:** a test-only `GatedMembership` (a `MembershipView` that delegates to the real registry) parks `executeIfCurrent` calls, which happen only after the bytes are received and verified.
+  - Membership-change tests (switch, re-join the same room, leave, close session) → `STALE_BINDING`, nothing published, staging empty.
+  - The 24-file race releases two verified uploads together → exactly one `COMMITTED` and one `ROOM_FILE_LIMIT`, 25 files and 25 directories.
+  - No production hook is needed except the stream decorator, which simulates disk failures.
 
 ### S08 — Server FILE_GET + invalidation abort
 1. **Objective:** streamed verified downloads, and cancellation of transfers on a room change.
