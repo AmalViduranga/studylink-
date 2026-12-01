@@ -18,7 +18,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S03 | Shared `FileProtocol` builders/parsers | S01, S02 | Completed and verified (2026-12-02; FileProtocolTest 161/161, shared 336/336, reactor `test-compile` OK) |
 | ☑ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Completed and verified (2026-12-02; RoomFileStoreTest 67/67 ×4 runs, shared 341/341, server 114/114; NTFS directory ATOMIC_MOVE confirmed) |
 | ☑ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Completed and verified (2026-12-02; store tests 116 = 112 pass + 4 symlink skips (no Windows symlink privilege); junction tests pass; full reactor `verify`: shared 362, server 163, client 43) |
-| ☐ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Not started |
+| ☑ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Completed and verified (2026-12-02; FileTransferServerTest 27/27 ×6 runs; all-module `test`: shared 362, server 189 (4 symlink skips), client 43, with M5's fixed-port test excluded because a local server held 45402) |
 | ☐ | S07 | Server FILE_PUT upload pipeline | S06 | Not started |
 | ☐ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Not started |
 | ☐ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Not started |
@@ -724,7 +724,42 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
    - `close()` releases the port and closes the queued sockets.
 10. See 9.
 11. **Manual:** before S09 there is no packaged entry point, so the tests are the verification. Optionally start the server in jshell with the server JAR on the class path.
-12. **Commands:** `.\mvnw.cmd -pl server -am test -Dtest=FileTransferServerTest -Dsurefire.failIfNoSpecifiedTests=false`.
+12. **Commands:** `.\mvnw.cmd -o -pl server -am test "-Dtest=FileTransferServerTest*" -Dsurefire.failIfNoSpecifiedTests=false`.
+    - If a local StudyLink server is running, the full build fails only M5's fixed-port test, and the locked JAR also prevents packaging.
+    - Use `.\mvnw.cmd -o test '-Dtest=!ChatServerIntegrationTest#bindsToConfiguredDefaultPort45402AndServesClient' -Dsurefire.failIfNoSpecifiedTests=false`, or stop the local server first.
+
+**S06 outcome (2026-12-02).**
+- **Files:** `server/files/FileTransferServer.java` and `FileTransferServerTest` (27 tests).
+- **Constructors:**
+  - `FileTransferServer(StudyLinkConfig, MembershipView, RoomFileStore)`
+  - `FileTransferServer(String bindHost, int port, StudyLinkConfig, MembershipView, RoomFileStore)`
+  - The constructor throws `IllegalArgumentException` if the store does not manage every configured room.
+- **API:** `start()` (throws `IOException`; `IllegalStateException` if already started or closed), `isRunning()`, `boundPort()`, `boundAddress()`, `openConnectionCount()`, idempotent `close()`.
+- **Constants:** `DEFAULT_IO_TIMEOUT_MS = 15000`, `BUSY_QUEUE_CAPACITY = 16`.
+- **Package-private test hooks:** `setIoTimeoutMillis`, `setBusyTimeoutsMillis`, `setBusyResponderGate`, `activeWorkerCount`, `queuedConnectionCount`, `busyQueueSize`, `threadsTerminated`.
+- **Threads** (all daemon):
+  - acceptor `studylink-files-acceptor-<port>`;
+  - workers in a `ThreadPoolExecutor(n, n, ArrayBlockingQueue(q), AbortPolicy)` named `studylink-files-worker-<port>-k`;
+  - BUSY responder `studylink-files-busy-<port>`, with a queue of 16.
+- **BUSY (D3, as designed):**
+  - The responder reads the request with a 1 s timeout and echoes `id`, or sends `null`.
+  - It writes `BUSY` ("… busy (4 active, 8 queued); retry shortly"), calls `shutdownOutput`, drains for up to 500 ms (at most 64 KiB) and closes.
+  - If its queue is full, the acceptor closes the socket at once.
+- **Worker order:**
+  1. `SO_TIMEOUT` of 15 s.
+  2. `FrameCodec.readFrame` on the raw socket stream. There is no buffering on input, so S07 can read raw bytes after the frame.
+  3. `FileProtocol.parseRequest(frame, config.maxFileSizeBytes())`.
+  4. `isCurrent` → `STALE_BINDING`.
+  5. Dispatch:
+     - `FILE_LIST`: `store.list(roomId)` → `buildListResponse`. An `IllegalArgumentException` from an unknown room becomes `STORAGE_ERROR` (host misconfiguration, logged).
+     - `FILE_PUT` / `FILE_GET`: `UNSUPPORTED_OP` placeholders, sent after validation and the membership check. Neither creates staging nor touches the store.
+- **Shutdown (D8):** listener closed → `shutdownNow()` (queued tasks' sockets closed) → responder interrupted and its queue closed → all tracked sockets closed → bounded waits of 3 s for the workers, the responder and the acceptor.
+  - An acceptor race is handled: a socket accepted during `close()` is closed by the acceptor itself.
+- **Deviation from D8:** none. **Deviation from D3:** the drain step is bounded at 500 ms and 64 KiB; D3 just said "briefly".
+- **Test design:**
+  - Saturation is deterministic. Silent clients park the 4 workers in `readFrame`; the test waits for the exact counters (4 active / 8 queued / 16 BUSY-queued); a latch gate holds the BUSY responder.
+  - Checked behaviour: `BUSY` with echoed id; `BUSY` with null id; overflow closed with no frame; holders released and all 12 served; 0 open sockets.
+  - Shutdown: 4 active + 8 queued + 3 BUSY-queued all closed in well under 10 s; threads terminated; the port refuses new connections.
 13. **Done when:** all tests pass, including the deterministic BUSY test.
 14. **Risks:**
     - BUSY test flakiness. Use latches and a short `IO_TIMEOUT_MS`; never use sleeps as assertions.
