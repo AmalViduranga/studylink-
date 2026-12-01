@@ -131,12 +131,12 @@ class RoomFileStoreTest {
         }
 
         @Test
-        void reopeningAnExistingLayoutWorksAndStartsWithAnEmptyCatalogue() throws Exception {
+        void reopeningAnExistingLayoutRecoversItsCommittedFiles() throws Exception {
             RoomFileStore first = newStore();
-            commitNew(first, "netprog", "a.txt", bytes("a"));
-            RoomFileStore second = newStore(); // S05 adds recovery; S04 must just not fail
-            assertEquals(0, second.committedCount("netprog"));
-            assertEquals(1, children(second.roomsRoot().resolve("netprog")).size(), "existing bundle is left untouched");
+            FileRecord committed = commitNew(first, "netprog", "a.txt", bytes("a"));
+            RoomFileStore second = newStore(); // S05: recovery rebuilds the catalogue (see RoomFileStoreRecoveryTest)
+            assertEquals(List.of(committed), second.list("netprog"));
+            assertEquals(1, children(second.roomsRoot().resolve("netprog")).size(), "existing bundle is left in place");
         }
 
         @Test

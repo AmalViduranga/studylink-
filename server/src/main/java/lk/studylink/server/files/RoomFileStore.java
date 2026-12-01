@@ -10,12 +10,15 @@ import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.DirectoryStream;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -31,13 +34,15 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.LongSupplier;
-import java.util.regex.Pattern;
-import java.util.stream.Stream;
 import lk.studylink.shared.config.StudyLinkConfig;
 import lk.studylink.shared.model.FileRecord;
 import lk.studylink.shared.model.RoomDefinition;
+import lk.studylink.shared.protocol.ChatProtocol;
 import lk.studylink.shared.protocol.FileProtocol;
 import lk.studylink.shared.protocol.FileTransferRules;
+import lk.studylink.shared.protocol.FrameCodec;
+import lk.studylink.shared.protocol.FrameFormatException;
+import lk.studylink.shared.protocol.ProtocolConstants;
 
 /**
  * Member 3's durable room file store on the host: private staging, verification, atomic publication
@@ -75,8 +80,11 @@ import lk.studylink.shared.protocol.FileTransferRules;
  * store never calls back into membership code, and nothing blocks while holding the catalogue lock
  * except one directory rename.
  *
- * <p>Startup recovery of existing bundles is not implemented here; that is stage S05. A new store
- * starts with an empty catalogue and ignores anything already on disk.
+ * <h2>Startup recovery</h2>
+ * The constructor empties {@code staging/}, then rebuilds the catalogue from valid committed bundles
+ * of the configured rooms, deleting invalid ones. Symbolic links and junctions are never followed.
+ * Directories of rooms that are not configured are left untouched. Any cleanup failure aborts
+ * construction with an {@link IOException}. See {@link #recoveryReport()}.
  */
 public final class RoomFileStore {
 
@@ -85,11 +93,13 @@ public final class RoomFileStore {
     public static final String CONTENT_FILE = "content.bin";
     public static final String BUNDLE_FILE = "bundle.json";
 
-    /** Room IDs used as directory names: ASCII letters, digits, {@code _} and {@code -}, at most 64 characters. */
-    private static final Pattern SAFE_ROOM_ID = Pattern.compile("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$");
+    /** The exact field set of {@code bundle.json}. */
+    static final Set<String> BUNDLE_FIELDS = Set.of("fileId", "roomId", "name", "size", "sha256", "uploadedAtEpochMs");
 
-    /** Windows device names that cannot be used as directory names on any platform this server targets. */
-    private static final Set<String> RESERVED_NAMES = buildReservedNames();
+    /** Upper bound for a plausible {@code bundle.json} (the frame limit; real bundles are a few hundred bytes). */
+    private static final long MAX_BUNDLE_JSON_BYTES = ProtocolConstants.MAX_FRAME_PAYLOAD_BYTES;
+
+    private static final System.Logger LOGGER = System.getLogger(RoomFileStore.class.getName());
 
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
 
@@ -127,6 +137,7 @@ public final class RoomFileStore {
     private final ReentrantLock catalogueLock = new ReentrantLock();
     /** roomId → (fileId → stored file). Guarded by {@link #catalogueLock}. */
     private final Map<String, Map<String, StoredFile>> catalogue = new HashMap<>();
+    private final RecoveryReport recoveryReport;
 
     /**
      * Creates a store from the server configuration ({@code data.dir}, {@code rooms.catalog},
@@ -212,6 +223,7 @@ public final class RoomFileStore {
         for (String id : roomDirs.keySet()) {
             catalogue.put(id, new HashMap<>());
         }
+        this.recoveryReport = recover();
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -689,20 +701,10 @@ public final class RoomFileStore {
         if (!normalized.startsWith(stagingRoot) || normalized.equals(stagingRoot)) {
             throw new IllegalStateException("Refusing to delete outside the staging area: " + normalized);
         }
-        if (!Files.exists(normalized, LinkOption.NOFOLLOW_LINKS)) {
-            return;
-        }
-        try (Stream<Path> walk = Files.walk(normalized)) {
-            List<Path> paths = walk.sorted(Comparator.reverseOrder()).toList();
-            for (Path p : paths) {
-                try {
-                    Files.deleteIfExists(p);
-                } catch (IOException ignored) {
-                    // Best effort; leftovers are removed by S05 startup recovery.
-                }
-            }
-        } catch (IOException | RuntimeException ignored) {
-            // Best effort, as above.
+        try {
+            deleteTreeNoFollow(normalized, stagingRoot);
+        } catch (IOException ignored) {
+            // Best effort during operation; startup recovery empties staging/ or fails loudly.
         }
     }
 
@@ -713,12 +715,10 @@ public final class RoomFileStore {
     }
 
     private static void requireSafeRoomId(String id) {
-        if (!SAFE_ROOM_ID.matcher(id).matches()) {
-            throw new IllegalArgumentException("Room ID '" + id
-                    + "' is not a safe directory name (allowed: letters, digits, '_' and '-', at most 64 characters)");
-        }
-        if (RESERVED_NAMES.contains(id.toLowerCase(Locale.ROOT))) {
-            throw new IllegalArgumentException("Room ID '" + id + "' is a reserved device name");
+        if (!RoomDefinition.isSafeId(id)) {
+            throw new IllegalArgumentException("Room ID '" + id + "' is not a safe directory name (allowed: 1-"
+                    + RoomDefinition.MAX_ID_LENGTH + " ASCII letters, digits, '_' and '-', starting with a letter"
+                    + " or digit, and not a Windows device name)");
         }
     }
 
@@ -737,12 +737,231 @@ public final class RoomFileStore {
         Files.createDirectories(dir);
     }
 
-    private static Set<String> buildReservedNames() {
-        Set<String> names = new HashSet<>(Set.of("con", "prn", "aux", "nul"));
-        for (int i = 1; i <= 9; i++) {
-            names.add("com" + i);
-            names.add("lpt" + i);
+    // ---------------------------------------------------------------------------------------------
+    // Startup recovery (S05)
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Summary of the startup recovery that ran when this store was constructed.
+     *
+     * @param stagingEntriesRemoved number of top-level entries removed from {@code staging/}
+     * @param recoveredPerRoom      roomId → number of bundles recovered into the catalogue
+     * @param rejected              one line per removed invalid entry: {@code "<roomId>/<entry>: <reason>"}
+     */
+    public record RecoveryReport(int stagingEntriesRemoved, Map<String, Integer> recoveredPerRoom, List<String> rejected) {
+        public RecoveryReport {
+            recoveredPerRoom = Map.copyOf(recoveredPerRoom);
+            rejected = List.copyOf(rejected);
         }
-        return Set.copyOf(names);
+
+        public int recoveredTotal() {
+            return recoveredPerRoom.values().stream().mapToInt(Integer::intValue).sum();
+        }
+    }
+
+    /** The startup recovery summary of this store instance. */
+    public RecoveryReport recoveryReport() {
+        return recoveryReport;
+    }
+
+    /** Thrown internally when a bundle fails validation; carries a log-safe reason. */
+    private static final class InvalidBundleException extends Exception {
+        InvalidBundleException(String reason) {
+            super(reason, null, false, false);
+        }
+    }
+
+    /**
+     * Rebuilds the catalogue from disk (plan D7).
+     * <ol>
+     *   <li>Empties {@code staging/}. Startup fails if anything cannot be removed.</li>
+     *   <li>Validates every entry of every configured room directory. Valid bundles are loaded; invalid
+     *       entries are deleted (links and junctions are deleted, never followed). Startup fails if an
+     *       invalid entry cannot be deleted.</li>
+     *   <li>Directories of rooms that are not configured are never visited.</li>
+     * </ol>
+     * Content is <em>not</em> re-hashed (D7). Commits were verified before publication, and publication
+     * is atomic. The exact-size check catches truncated or replaced content.
+     */
+    private RecoveryReport recover() throws IOException {
+        requireRealDirectory(stagingRoot);
+        requireRealDirectory(roomsRoot);
+
+        int stagingRemoved = 0;
+        for (Path entry : listChildren(stagingRoot)) {
+            deleteTreeNoFollow(entry, stagingRoot);
+            stagingRemoved++;
+        }
+        if (!listChildren(stagingRoot).isEmpty()) {
+            throw new IOException("Staging directory could not be emptied: " + stagingRoot);
+        }
+
+        Map<String, Integer> recoveredPerRoom = new LinkedHashMap<>();
+        List<String> rejected = new ArrayList<>();
+        Map<String, List<StoredFile>> recovered = new LinkedHashMap<>();
+        for (Map.Entry<String, Path> room : roomDirs.entrySet()) {
+            String roomId = room.getKey();
+            Path roomDir = room.getValue();
+            requireRealDirectory(roomDir);
+            List<StoredFile> valid = new ArrayList<>();
+            for (Path entry : listChildren(roomDir)) {
+                String entryName = entry.getFileName().toString();
+                try {
+                    valid.add(validateBundle(roomId, roomDir, entry));
+                } catch (InvalidBundleException e) {
+                    String line = roomId + "/" + entryName + ": " + e.getMessage();
+                    LOGGER.log(System.Logger.Level.WARNING, "Removing invalid file bundle " + line);
+                    try {
+                        deleteTreeNoFollow(entry, roomDir);
+                    } catch (IOException deleteFailure) {
+                        throw new IOException("Cannot remove invalid file bundle " + line + " ("
+                                + deleteFailure.getMessage() + "); fix or remove it manually before starting the server",
+                                deleteFailure);
+                    }
+                    rejected.add(line);
+                }
+            }
+            recovered.put(roomId, valid);
+            recoveredPerRoom.put(roomId, valid.size());
+            if (valid.size() > maxFilesPerRoom) {
+                LOGGER.log(System.Logger.Level.WARNING, "Room " + roomId + " holds " + valid.size()
+                        + " files, above the limit of " + maxFilesPerRoom + "; all are kept and new uploads are refused");
+            }
+        }
+
+        catalogueLock.lock();
+        try {
+            for (Map.Entry<String, List<StoredFile>> room : recovered.entrySet()) {
+                Map<String, StoredFile> map = catalogue.get(room.getKey());
+                for (StoredFile stored : room.getValue()) {
+                    map.put(stored.record().fileId(), stored);
+                }
+            }
+        } finally {
+            catalogueLock.unlock();
+        }
+
+        RecoveryReport report = new RecoveryReport(stagingRemoved, recoveredPerRoom, rejected);
+        LOGGER.log(System.Logger.Level.INFO, "File store recovery at " + dataRoot + ": recovered "
+                + report.recoveredTotal() + " file(s) " + recoveredPerRoom + ", removed " + rejected.size()
+                + " invalid bundle(s), cleared " + stagingRemoved + " staging entr" + (stagingRemoved == 1 ? "y" : "ies"));
+        return report;
+    }
+
+    private StoredFile validateBundle(String roomId, Path roomDir, Path entry) throws InvalidBundleException, IOException {
+        String dirName = entry.getFileName().toString();
+        if (!FileTransferRules.isValidFileId(dirName)) {
+            throw new InvalidBundleException("name is not a server file ID");
+        }
+        Path bundleDir = requireUnder(roomDir, entry);
+        BasicFileAttributes dirAttrs = readAttributesNoFollow(bundleDir);
+        if (dirAttrs == null || !isRealDirectory(dirAttrs)) {
+            throw new InvalidBundleException("not a real directory (file, link or junction)");
+        }
+
+        Path bundlePath = bundleDir.resolve(BUNDLE_FILE);
+        BasicFileAttributes bundleAttrs = readAttributesNoFollow(bundlePath);
+        if (bundleAttrs == null) {
+            throw new InvalidBundleException(BUNDLE_FILE + " is missing");
+        }
+        if (!bundleAttrs.isRegularFile()) {
+            throw new InvalidBundleException(BUNDLE_FILE + " is not a regular file");
+        }
+        if (bundleAttrs.size() < 1 || bundleAttrs.size() > MAX_BUNDLE_JSON_BYTES) {
+            throw new InvalidBundleException(BUNDLE_FILE + " has an implausible size of " + bundleAttrs.size() + " bytes");
+        }
+
+        JsonObject json;
+        try {
+            json = FrameCodec.decodePayloadBytes(Files.readAllBytes(bundlePath));
+        } catch (FrameFormatException e) {
+            throw new InvalidBundleException(BUNDLE_FILE + " is not a valid JSON object");
+        }
+        if (!BUNDLE_FIELDS.equals(json.keySet())) {
+            throw new InvalidBundleException(BUNDLE_FILE + " must contain exactly the fields " + BUNDLE_FIELDS);
+        }
+        String storedRoomId = ChatProtocol.extractStrictString(json, "roomId");
+        if (storedRoomId == null) {
+            throw new InvalidBundleException(BUNDLE_FILE + " field roomId is not a string");
+        }
+        FileRecord record;
+        try {
+            record = FileProtocol.parseFileRecord(json);
+        } catch (FrameFormatException e) {
+            throw new InvalidBundleException(BUNDLE_FILE + " metadata is invalid (" + e.getMessage() + ")");
+        }
+        if (!record.fileId().equals(dirName)) {
+            throw new InvalidBundleException("fileId does not match its directory");
+        }
+        if (!storedRoomId.equals(roomId)) {
+            throw new InvalidBundleException("roomId does not match its room directory");
+        }
+
+        Path contentPath = bundleDir.resolve(CONTENT_FILE);
+        BasicFileAttributes contentAttrs = readAttributesNoFollow(contentPath);
+        if (contentAttrs == null) {
+            throw new InvalidBundleException(CONTENT_FILE + " is missing");
+        }
+        if (!contentAttrs.isRegularFile()) {
+            throw new InvalidBundleException(CONTENT_FILE + " is not a regular file");
+        }
+        if (contentAttrs.size() != record.size()) {
+            throw new InvalidBundleException(CONTENT_FILE + " has " + contentAttrs.size()
+                    + " bytes but metadata declares " + record.size());
+        }
+        return new StoredFile(record, contentPath);
+    }
+
+    /**
+     * Deletes {@code path} and, if it is a real directory, everything inside it. Symbolic links and
+     * other reparse points (Windows junctions) are deleted themselves, never followed. Every path is
+     * checked to stay strictly under {@code base}. Any failure is thrown.
+     */
+    private static void deleteTreeNoFollow(Path path, Path base) throws IOException {
+        Path normalized = path.toAbsolutePath().normalize();
+        if (!normalized.startsWith(base) || normalized.equals(base)) {
+            throw new IOException("Refusing to delete outside " + base + ": " + normalized);
+        }
+        BasicFileAttributes attrs = readAttributesNoFollow(normalized);
+        if (attrs == null) {
+            return;
+        }
+        if (isRealDirectory(attrs)) {
+            for (Path child : listChildren(normalized)) {
+                deleteTreeNoFollow(child, base);
+            }
+        }
+        Files.deleteIfExists(normalized);
+    }
+
+    /** A directory that is neither a symbolic link nor another reparse point (such as a Windows junction). */
+    private static boolean isRealDirectory(BasicFileAttributes attrs) {
+        return attrs.isDirectory() && !attrs.isSymbolicLink() && !attrs.isOther();
+    }
+
+    private static void requireRealDirectory(Path dir) throws IOException {
+        BasicFileAttributes attrs = readAttributesNoFollow(dir);
+        if (attrs == null || !isRealDirectory(attrs)) {
+            throw new IOException("Storage directory is not a real directory (missing, link or junction): " + dir);
+        }
+    }
+
+    private static BasicFileAttributes readAttributesNoFollow(Path path) throws IOException {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        } catch (NoSuchFileException e) {
+            return null;
+        }
+    }
+
+    private static List<Path> listChildren(Path dir) throws IOException {
+        List<Path> children = new ArrayList<>();
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir)) {
+            for (Path child : stream) {
+                children.add(child);
+            }
+        }
+        children.sort(Comparator.naturalOrder());
+        return children;
     }
 }

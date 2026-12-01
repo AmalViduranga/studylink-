@@ -30,6 +30,12 @@ The server exposes three predefined study rooms (SRS Section 1 & Section 6.4):
 | `revision` | `Exam Revision` |
 | `workshop` | `Project Workshop` |
 
+**Configured room IDs** (`rooms.catalog`) must be 1–64 ASCII letters, digits, `_` or `-`, starting with a letter or digit. They must not be Windows device names (`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`), and they must be unique ignoring case.
+
+- `ConfigLoader` enforces this rule (since M3 S05), because the host file store uses room IDs as directory names. The rule is `RoomDefinition.isSafeId`.
+- The three default IDs satisfy it.
+- The `RoomDefinition` constructor does not enforce the rule, so clients still accept any room ID a server sends.
+
 Each student session holds **at most one active room** at a time. Joining or switching rooms issues a fresh monotonic `revision` and invalidates any previous `RoomBinding(sessionId, roomId, revision)`.
 
 ---

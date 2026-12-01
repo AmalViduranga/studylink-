@@ -17,7 +17,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S02 | Shared `FileRecord` model + `FileTransferRules` (name/size/digest helpers) | S01 | Completed and verified (2026-12-02; shared 175/175 tests, full reactor `test-compile` OK) |
 | ☑ | S03 | Shared `FileProtocol` builders/parsers | S01, S02 | Completed and verified (2026-12-02; FileProtocolTest 161/161, shared 336/336, reactor `test-compile` OK) |
 | ☑ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Completed and verified (2026-12-02; RoomFileStoreTest 67/67 ×4 runs, shared 341/341, server 114/114; NTFS directory ATOMIC_MOVE confirmed) |
-| ☐ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Not started |
+| ☑ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Completed and verified (2026-12-02; store tests 116 = 112 pass + 4 symlink skips (no Windows symlink privilege); junction tests pass; full reactor `verify`: shared 362, server 163, client 43) |
 | ☐ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Not started |
 | ☐ | S07 | Server FILE_PUT upload pipeline | S06 | Not started |
 | ☐ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Not started |
@@ -659,6 +659,44 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 14. **Risks:** deleting a user's data by mistake. Restrict deletion to `staging/` and to directories under configured room directories that fail validation.
 15. **Report:** the recovery rules as implemented.
 
+**S05 outcome (2026-12-02).**
+- **Where recovery runs:** in the constructor, after the directories are created. `RoomFileStore.recover()` is private. The result is exposed as `public RecoveryReport recoveryReport()`, a record of `(int stagingEntriesRemoved, Map<String,Integer> recoveredPerRoom, List<String> rejected)` with a `recoveredTotal()` method. Each `rejected` entry has the form `"<roomId>/<entry>: <reason>"`, and content is never logged.
+- **Staging:**
+  - Every child of `staging/` is deleted; the directory itself is kept.
+  - Any failure, or a non-empty `staging/` afterwards, throws an `IOException`, and startup aborts.
+- **Room directories:**
+  - `staging/`, `rooms/` and every configured room directory must be *real* directories: not a symlink and not another reparse point (`isOther()`, which covers Windows junctions). Otherwise startup aborts **before anything is deleted inside them**.
+  - Directories of rooms that are not configured, and any other files under `data.dir`, are never visited.
+- **Bundle validation.** Every child of a configured room directory is checked, in this order:
+  1. its name passes `isValidFileId`;
+  2. it is a real directory;
+  3. `bundle.json` is a regular file of 1–16,384 bytes;
+  4. `bundle.json` is strict JSON, parsed with `FrameCodec.decodePayloadBytes`: lenient syntax, trailing garbage and non-object roots are rejected;
+  5. its key set is **exactly** the six fields;
+  6. `roomId` is a strict string;
+  7. `FileProtocol.parseFileRecord` succeeds (strict types; `FileRecord` rules for name, size ≥ 1, lowercase digest and timestamp ≥ 0);
+  8. `fileId` equals the directory name, and `roomId` equals the room;
+  9. `content.bin` is a regular file (not a link or reparse point) whose size equals `size`.
+- **Invalid entries:**
+  - They are deleted with `deleteTreeNoFollow`, which deletes links and junctions themselves and never descends into them, and checks every path with `startsWith(base)`.
+  - If an invalid entry cannot be deleted, startup aborts with `"Cannot remove invalid file bundle <room>/<entry> (...)"`.
+  - Stray regular files in a room directory also count as invalid entries.
+- **Tolerated by design:**
+  - Extra files inside a valid bundle directory are ignored, not deleted, so a `desktop.ini` or `Thumbs.db` cannot destroy a committed file.
+  - Content is **not** re-hashed at startup (D7): commits were verified before publication, publication is atomic, and the exact-size check catches truncation.
+  - A room above its limit keeps every valid file. `commit` already refuses when `size() >= max`.
+- **Operational discard:** `StagedUpload.discard()` now uses the same no-follow deletion. It stays best-effort; leftovers are removed by the next startup.
+- **Room-ID alignment (shared change):**
+  - `RoomDefinition.isSafeId(String)` and `MAX_ID_LENGTH = 64` were added, and `ConfigLoader.parseRoomsCatalog` now enforces them, including case-insensitive duplicate detection. `RoomFileStore` uses the same helper.
+  - The `RoomDefinition` constructor is unchanged, because the client builds `RoomDefinition`s from server responses.
+  - All repository configs and tests use the default IDs, which pass.
+  - This is documented in `protocol.md` §2, and still needs M1 (group leader) review.
+- **Tests:**
+  - `RoomFileStoreRecoveryTest`: 49 tests, 4 skipped. The skipped ones are the symlink tests, because this Windows account cannot create symlinks without Developer Mode.
+  - **Windows junctions created with `mklink /J` are tested and pass:** in staging, as a bundle directory, and as a room directory.
+  - Read-only-file tests prove that cleanup and delete failures abort startup.
+  - `RoomIdValidationTest` (shared): 21 tests.
+  - The S04 test that asserted an empty catalogue after reopening was updated to assert recovery.
 ### S06 — `FileTransferServer`: lifecycle, pool, BUSY, dispatch, FILE_LIST
 1. **Objective:** a running TCP service with a bounded pool and FILE_LIST.
 2. **Why:** establishes the connection model before the data-path operations.
