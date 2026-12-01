@@ -14,7 +14,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☐/☑ | Stage | Title | Depends on | Status |
 |---|---|---|---|---|
 | ☑ | S01 | Freeze the FILE_* wire contract in `protocol.md` (docs only) | — | Completed and verified (2026-12-02; doc review only, no Maven run because C: had no free space; see S01 clarifications) |
-| ☐ | S02 | Shared `FileRecord` model + `FileTransferRules` (name/size/digest helpers) | S01 | Not started |
+| ☑ | S02 | Shared `FileRecord` model + `FileTransferRules` (name/size/digest helpers) | S01 | Completed and verified (2026-12-02; shared 175/175 tests, full reactor `test-compile` OK) |
 | ☐ | S03 | Shared `FileProtocol` builders/parsers | S01, S02 | Not started |
 | ☐ | S04 | Server `RoomFileStore`: layout, staging, atomic commit, catalogue | S02 | Not started |
 | ☐ | S05 | Server `RoomFileStore`: startup recovery & persistence | S04 | Not started |
@@ -508,7 +508,30 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
    - IDs: valid and invalid.
 9–10. **Integration tests:** none.
 11. **Manual:** none beyond the tests. Optionally run `FileTransferRules.sha256Hex` on a local file in jshell (`--class-path shared/target/classes;<gson jar>`) and compare with `Get-FileHash`.
-12. **Commands:** `.\mvnw.cmd -pl shared test -Dtest=FileRecordTest+FileTransferRulesTest`.
+12. **Commands:** `.\mvnw.cmd -o -pl shared test "-Dtest=FileRecordTest,FileTransferRulesTest*"`.
+    - Use a comma: Surefire 3.5.2 rejects `A+B`.
+    - The trailing `*` includes the `@Nested` classes.
+    - `-o` (offline) prevents downloads while C: is nearly full.
+
+**S02 outcome (2026-12-02).**
+- **Files:**
+  - `shared/model/FileRecord.java`
+  - `shared/protocol/FileTransferRules.java`
+  - `shared/src/test/java/lk/studylink/shared/model/FileRecordTest.java`
+  - `shared/src/test/java/lk/studylink/shared/protocol/FileTransferRulesTest.java`
+- **`FileRecord(String fileId, String name, long size, String sha256, long uploadedAtEpochMs)`:**
+  - A record. Its compact constructor validates every component and throws NPE/IAE, following the `RoomBinding`/`ChatEvent` style.
+  - It **never trims**. It requires a valid ID, a valid name, `size >= 1`, a **canonical lowercase** digest and a timestamp `>= 0`.
+  - Gson 2.13 serializes it as exactly the 5 contract fields in component order. `fromJson` runs the constructor, so invalid JSON throws.
+- **`FileTransferRules` (final utility class):**
+  - Constants: `ERR_INVALID_FILE="INVALID_FILE"`; `ERR_TOO_LARGE` and `ERR_BAD_REQUEST`, which alias the `ChatProtocol` constants; `MAX_DISPLAY_NAME_UTF8_BYTES=100`; `ALLOWED_EXTENSIONS=List.of(".pdf",".txt")`; `SHA256_HEX_LENGTH=64`; `FILE_ID_PREFIX="f-"`; `FILE_ID_PATTERN`.
+  - Name: `Optional<String> validateDisplayName(String)` throws NPE on `null`. `boolean isValidDisplayName(String)` returns `false` for `null`.
+  - Size: `Optional<String> validateSize(long)` uses `ProtocolConstants.MAX_FILE_UPLOAD_BYTES`. `validateSize(long size, long maxBytes)` throws IAE if `maxBytes < 1`.
+  - Digest: `boolean isValidSha256Hex(String)`, `boolean isCanonicalSha256Hex(String)`, `Optional<String> validateSha256(String)` (`null` gives `BAD_REQUEST`), and `String normalizeSha256(String)` (IAE if invalid).
+  - ID: `String newFileId()` and `boolean isValidFileId(String)`.
+- **Deviation from the S02 list above:**
+  - `newSha256()`, `toHex(byte[])` and `sha256Hex(Path)` were **deferred** at the user's instruction: no digest computation and no file-system code in S02.
+  - Add them in the first stage that needs them: S04/S07 server streaming hash, S10 client upload digest. Put them in `FileTransferRules` to avoid duplication.
 13. **Done when:** all shared tests pass.
 14. **Risks:** the class name may clash with a future helper. Check before creating.
 15. **Report:** exact signatures.
