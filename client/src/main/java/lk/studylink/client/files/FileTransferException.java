@@ -8,6 +8,8 @@ import lk.studylink.shared.protocol.FileProtocol;
  * A file-transfer operation did not succeed. {@link #kind()} says what went wrong;
  * {@link #errorCode()} carries the protocol error code (protocol.md §3.4.8) when there is one.
  *
+ * <p>A failed download has no server-side effect, so download failures are never outcome-uncertain.
+ *
  * <p>{@link #isOutcomeUncertain()} is {@code true} only for uploads that may have been committed even
  * though no {@code COMMITTED} receipt arrived, for example when the connection dropped after every byte
  * was sent. The caller must then refresh the file list before retrying (protocol.md §3.4.6, SRS §6.4);
@@ -31,6 +33,8 @@ public final class FileTransferException extends Exception {
         BINDING_CHANGED,
         /** The local source file changed (shrank or became unreadable) while it was being uploaded. */
         SOURCE_CHANGED,
+        /** Writing or publishing the downloaded file on the local disk failed (S11). */
+        LOCAL_STORAGE_FAILED,
         /** The caller cancelled the transfer. */
         CANCELLED
     }

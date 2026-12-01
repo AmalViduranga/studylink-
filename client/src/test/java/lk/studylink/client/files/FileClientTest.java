@@ -709,6 +709,343 @@ class FileClientTest {
         }
     }
 
+    @Nested
+    class Download {
+
+        private Path outDir() throws IOException {
+            return Files.createDirectories(tempDir.resolve("downloads"));
+        }
+
+        private List<String> entries(Path dir) throws IOException {
+            try (var stream = Files.list(dir)) {
+                return stream.map(x -> x.getFileName().toString()).sorted().toList();
+            }
+        }
+
+        /** Serves {@code rec} as the SENDING header followed by {@code body}, then closes. */
+        private Script serve(FileRecord rec, byte[] body) {
+            return c -> {
+                JsonObject req = c.readRequest();
+                JsonObject data = req.getAsJsonObject("data");
+                assertEquals(rec.fileId(), data.get("fileId").getAsString());
+                assertEquals("revision", data.get("roomId").getAsString());
+                c.send(FileProtocol.buildSendingResponse(id(req), rec));
+                c.sendRaw(body);
+            };
+        }
+
+        /** Every failed download: never uncertain, no .part left, the destination not created. */
+        private FileTransferException failed(FileClient fc, String fileId, Path target, TransferProgressListener p,
+                                             TransferCancellation cancel) throws IOException {
+            FileTransferException e = assertThrows(FileTransferException.class,
+                    () -> fc.download(BINDING, fileId, target, p, cancel));
+            assertFalse(e.isOutcomeUncertain(), "downloads are never outcome-uncertain");
+            assertFalse(Files.exists(target), "no destination file after a failed download");
+            if (Files.isDirectory(target.getParent())) {
+                assertTrue(entries(target.getParent()).stream().noneMatch(n -> n.endsWith(".part")),
+                        "temporary .part files must be removed: " + entries(target.getParent()));
+            }
+            assertFalse(e.getMessage().contains(tempDir.toString()), "no local absolute paths in messages");
+            return e;
+        }
+
+        @Test
+        void textDownloadIsPublishedUnderTheChosenName() throws Exception {
+            byte[] content = "Lecture 07 notes\n".getBytes(StandardCharsets.UTF_8);
+            FileRecord rec = record("notes.txt", content);
+            ScriptedServer server = new ScriptedServer(serve(rec, content));
+            Path target = outDir().resolve("my copy of the notes.txt");
+            assertEquals(rec, client(server).download(BINDING, rec.fileId(), target));
+            assertArrayEquals(content, Files.readAllBytes(target));
+            assertEquals(List.of("my copy of the notes.txt"), entries(target.getParent()), "no .part left behind");
+        }
+
+        @Test
+        void pdfDownloadMatchesByteForByteWithMonotonicProgress() throws Exception {
+            byte[] content = random(1_000_000, 21);
+            FileRecord rec = record("Spec.pdf", content);
+            ScriptedServer server = new ScriptedServer(serve(rec, content));
+            List<long[]> progress = new CopyOnWriteArrayList<>();
+            Path target = outDir().resolve("Spec.pdf");
+            client(server).download(BINDING, rec.fileId(), target, (d, t) -> progress.add(new long[]{d, t}), null);
+            assertArrayEquals(content, Files.readAllBytes(target));
+            assertEquals(sha(content), FileTransferRules.sha256Hex(target));
+            assertEquals(0L, progress.get(0)[0], "progress starts at zero");
+            long last = -1;
+            for (long[] p : progress) {
+                assertTrue(p[0] >= last && p[0] <= content.length && p[1] == content.length);
+                last = p[0];
+            }
+            assertEquals(content.length, last, "progress ends at the exact total");
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"FILE_NOT_FOUND", "STALE_BINDING", "STORAGE_ERROR", "BAD_REQUEST"})
+        void serverErrorsAreRejections(String code) throws Exception {
+            ScriptedServer server = new ScriptedServer(c -> c.send(FileProtocol.buildErrorResponse(id(c.readRequest()), code, "no: " + code)));
+            FileTransferException e = failed(client(server), FileTransferRules.newFileId(), outDir().resolve("x.pdf"), null, null);
+            assertEquals(FileTransferException.Kind.SERVER_REJECTED, e.kind());
+            assertTrue(e.hasErrorCode(code));
+            assertEquals(1, server.accepted.get(), "no automatic retry");
+        }
+
+        @Test
+        void busyWithANullIdIsBusy() throws Exception {
+            ScriptedServer server = new ScriptedServer(c -> {
+                c.readRequest();
+                c.send(FileProtocol.buildErrorResponse(null, FileProtocol.ERR_BUSY, "busy"));
+            });
+            FileTransferException e = failed(client(server), FileTransferRules.newFileId(), outDir().resolve("x.pdf"), null, null);
+            assertTrue(e.isBusy());
+            assertEquals(1, server.accepted.get());
+        }
+
+        @Test
+        void malformedOrUnexpectedHeadersAreRejected() throws Exception {
+            byte[] content = random(500, 22);
+            FileRecord rec = record("a.pdf", content);
+            List<Script> scripts = List.of(
+                    c -> { c.readRequest(); c.sendRaw(new byte[]{0, 0, 0, 3, 'x', 'y', 'z'}); },                            // not JSON
+                    c -> { c.readRequest(); c.send(FileProtocol.buildSendingResponse("someone-else", rec)); },               // wrong id
+                    c -> c.send(FileProtocol.buildReadyResponse(id(c.readRequest()))),                                       // READY
+                    c -> c.send(FileProtocol.buildCommittedResponse(id(c.readRequest()), rec)),                              // COMMITTED
+                    c -> c.send(FileProtocol.buildListResponse(id(c.readRequest()), "revision", List.of(rec))),              // list
+                    c -> { JsonObject r = c.readRequest(); JsonObject bad = FileProtocol.buildSendingResponse(id(r), rec);
+                           bad.getAsJsonObject("data").getAsJsonObject("file").addProperty("sha256", rec.sha256().toUpperCase());
+                           c.send(bad); c.sendRaw(content); },                                                              // invalid record
+                    c -> { JsonObject r = c.readRequest(); JsonObject bad = FileProtocol.buildSendingResponse(id(r), rec);
+                           bad.getAsJsonObject("data").getAsJsonObject("file").addProperty("size", 0);
+                           c.send(bad); },                                                                                  // empty size
+                    c -> { JsonObject r = c.readRequest(); c.send(FileProtocol.buildSendingResponse(id(r),
+                           new FileRecord(FileTransferRules.newFileId(), "a.pdf", content.length, sha(content), 1L))); c.sendRaw(content); } // other fileId
+            );
+            for (Script script : scripts) {
+                ScriptedServer server = new ScriptedServer(script);
+                FileTransferException e = failed(client(server), rec.fileId(), outDir().resolve("a.pdf"), null, null);
+                assertEquals(FileTransferException.Kind.PROTOCOL_VIOLATION, e.kind(), e.getMessage());
+                assertEquals(1, server.accepted.get());
+            }
+        }
+
+        @Test
+        void announcedSizeAboveTheClientLimitIsRejectedBeforeAnyByteIsStored() throws Exception {
+            byte[] content = random(2_000, 23);
+            FileRecord rec = record("big.pdf", content);
+            ScriptedServer server = new ScriptedServer(serve(rec, content));
+            FileClient small = new FileClient("127.0.0.1", server.port(), 1_000, 2_000, 3_000, 3_000, null);
+            assertEquals(FileTransferException.Kind.PROTOCOL_VIOLATION,
+                    failed(small, rec.fileId(), outDir().resolve("big.pdf"), null, null).kind());
+        }
+
+        @Test
+        void earlyEofIsAConnectionFailure() throws Exception {
+            byte[] content = random(300_000, 24);
+            FileRecord rec = record("a.pdf", content);
+            ScriptedServer server = new ScriptedServer(serve(rec, java.util.Arrays.copyOf(content, 100_000)));
+            FileTransferException e = failed(client(server), rec.fileId(), outDir().resolve("a.pdf"), null, null);
+            assertEquals(FileTransferException.Kind.CONNECTION_FAILED, e.kind());
+            assertTrue(e.getMessage().contains("100000 of 300000"), e.getMessage());
+        }
+
+        @Test
+        void stalledServerTimesOut() throws Exception {
+            byte[] content = random(10_000, 25);
+            FileRecord rec = record("a.pdf", content);
+            ScriptedServer server = new ScriptedServer(c -> {
+                JsonObject req = c.readRequest();
+                c.send(FileProtocol.buildSendingResponse(id(req), rec));
+                c.sendRaw(java.util.Arrays.copyOf(content, 4_000));
+                c.expectSilence(3_000, "STALLED");
+            });
+            FileClient impatient = new FileClient("127.0.0.1", server.port(), MAX, 2_000, 3_000, 400, null);
+            FileTransferException e = failed(impatient, rec.fileId(), outDir().resolve("a.pdf"), null, null);
+            assertEquals(FileTransferException.Kind.CONNECTION_FAILED, e.kind());
+            assertTrue(e.getMessage().contains("4000 of 10000"), e.getMessage());
+        }
+
+        @Test
+        void connectionResetIsAConnectionFailure() throws Exception {
+            byte[] content = random(500_000, 26);
+            FileRecord rec = record("a.pdf", content);
+            ScriptedServer server = new ScriptedServer(c -> {
+                JsonObject req = c.readRequest();
+                c.send(FileProtocol.buildSendingResponse(id(req), rec));
+                c.sendRaw(java.util.Arrays.copyOf(content, 50_000));
+                c.socket.setSoLinger(true, 0); // reset instead of a clean close
+            });
+            assertEquals(FileTransferException.Kind.CONNECTION_FAILED,
+                    failed(client(server), rec.fileId(), outDir().resolve("a.pdf"), null, null).kind());
+        }
+
+        @Test
+        void digestOrSizeMismatchIsRejectedAndNothingIsPublished() throws Exception {
+            byte[] content = random(4_000, 27);
+            byte[] tampered = content.clone();
+            tampered[1_234] ^= 0x01;
+            FileRecord rec = record("a.pdf", content);
+            ScriptedServer corrupt = new ScriptedServer(serve(rec, tampered));
+            FileTransferException e = failed(client(corrupt), rec.fileId(), outDir().resolve("a.pdf"), null, null);
+            assertEquals(FileTransferException.Kind.PROTOCOL_VIOLATION, e.kind());
+            assertTrue(e.getMessage().contains("SHA-256"), e.getMessage());
+
+            // Header announces fewer bytes than the file has, with the digest of the whole file.
+            FileRecord shortHeader = new FileRecord(rec.fileId(), "a.pdf", 3_000, sha(content), 1L);
+            ScriptedServer wrongSize = new ScriptedServer(serve(shortHeader, content));
+            assertEquals(FileTransferException.Kind.PROTOCOL_VIOLATION,
+                    failed(client(wrongSize), rec.fileId(), outDir().resolve("b.pdf"), null, null).kind());
+        }
+
+        @Test
+        void existingDestinationIsNeverOverwrittenAndNoConnectionIsMade() throws Exception {
+            ScriptedServer server = new ScriptedServer(Conn::readRequest);
+            Path target = Files.writeString(outDir().resolve("keep.txt"), "my own work");
+            FileTransferException e = assertThrows(FileTransferException.class,
+                    () -> client(server).download(BINDING, FileTransferRules.newFileId(), target));
+            assertEquals(FileTransferException.Kind.LOCAL_VALIDATION, e.kind());
+            assertEquals("my own work", Files.readString(target));
+            assertEquals(0, server.accepted.get());
+        }
+
+        @Test
+        void destinationCreatedDuringTheDownloadIsNeverOverwritten() throws Exception {
+            byte[] content = random(200_000, 28);
+            FileRecord rec = record("a.pdf", content);
+            ScriptedServer server = new ScriptedServer(serve(rec, content));
+            Path target = outDir().resolve("race.pdf");
+            FileTransferException e = assertThrows(FileTransferException.class, () -> client(server).download(BINDING,
+                    rec.fileId(), target, (done, total) -> {
+                        if (done == total) { // verified bytes are complete; another program grabs the name now
+                            try {
+                                Files.writeString(target, "created by another program");
+                            } catch (IOException io) {
+                                throw new IllegalStateException(io);
+                            }
+                        }
+                    }, null));
+            assertEquals(FileTransferException.Kind.LOCAL_VALIDATION, e.kind());
+            assertFalse(e.isOutcomeUncertain());
+            assertEquals("created by another program", Files.readString(target), "the newcomer is untouched");
+            assertEquals(List.of("race.pdf"), entries(target.getParent()), "the .part file was removed");
+        }
+
+        @Test
+        void invalidDestinationsAndIdsAreRejectedBeforeConnecting() throws Exception {
+            ScriptedServer server = new ScriptedServer(Conn::readRequest);
+            FileClient fc = client(server);
+            assertEquals(FileTransferException.Kind.LOCAL_VALIDATION, assertThrows(FileTransferException.class,
+                    () -> fc.download(BINDING, FileTransferRules.newFileId(), tempDir.resolve("no/such/folder/a.pdf"))).kind());
+            Path fileAsFolder = Files.writeString(tempDir.resolve("plain.txt"), "x");
+            assertEquals(FileTransferException.Kind.LOCAL_VALIDATION, assertThrows(FileTransferException.class,
+                    () -> fc.download(BINDING, FileTransferRules.newFileId(), fileAsFolder.resolve("a.pdf"))).kind());
+            assertEquals(FileTransferException.Kind.LOCAL_VALIDATION, assertThrows(FileTransferException.class,
+                    () -> fc.download(BINDING, "f-1", outDir().resolve("a.pdf"))).kind());
+            assertEquals(FileTransferException.Kind.LOCAL_VALIDATION, assertThrows(FileTransferException.class,
+                    () -> fc.download(BINDING, FileTransferRules.newFileId(), outDir())).kind(), "an existing folder");
+            assertEquals(0, server.accepted.get());
+        }
+
+        @Test
+        void cancellationBeforeDuringAndJustBeforePublication() throws Exception {
+            byte[] content = random(2_000_000, 29);
+            FileRecord rec = record("a.pdf", content);
+
+            ScriptedServer never = new ScriptedServer(serve(rec, content));
+            TransferCancellation early = new TransferCancellation();
+            early.cancel();
+            assertEquals(FileTransferException.Kind.CANCELLED,
+                    failed(client(never), rec.fileId(), outDir().resolve("early.pdf"), null, early).kind());
+            assertEquals(0, never.accepted.get(), "a pre-cancelled download never connects");
+
+            ScriptedServer during = new ScriptedServer(serve(rec, content));
+            TransferCancellation mid = new TransferCancellation();
+            assertEquals(FileTransferException.Kind.CANCELLED, failed(client(during), rec.fileId(),
+                    outDir().resolve("mid.pdf"), (d, t) -> {
+                        if (d > 0) {
+                            mid.cancel();
+                        }
+                    }, mid).kind());
+
+            ScriptedServer late = new ScriptedServer(serve(rec, content));
+            TransferCancellation last = new TransferCancellation();
+            assertEquals(FileTransferException.Kind.CANCELLED, failed(client(late), rec.fileId(),
+                    outDir().resolve("late.pdf"), (d, t) -> {
+                        if (d == t) {
+                            last.cancel(); // every byte verified, but not yet published
+                        }
+                    }, last).kind());
+        }
+
+        @Test
+        void roomChangeDuringTheDownloadIsReportedAndNothingIsPublished() throws Exception {
+            byte[] content = random(300_000, 30);
+            FileRecord rec = record("a.pdf", content);
+            AtomicReference<RoomBinding> current = new AtomicReference<>(BINDING);
+            ScriptedServer complete = new ScriptedServer(c -> {
+                JsonObject req = c.readRequest();
+                c.send(FileProtocol.buildSendingResponse(id(req), rec));
+                current.set(OTHER); // the user switches rooms while the bytes stream
+                c.sendRaw(content);
+            });
+            assertEquals(FileTransferException.Kind.BINDING_CHANGED,
+                    failed(client(complete, current), rec.fileId(), outDir().resolve("a.pdf"), null, null).kind());
+
+            current.set(BINDING);
+            ScriptedServer cut = new ScriptedServer(c -> {
+                JsonObject req = c.readRequest();
+                c.send(FileProtocol.buildSendingResponse(id(req), rec));
+                c.sendRaw(java.util.Arrays.copyOf(content, 70_000));
+                current.set(OTHER); // the server's invalidation listener then cuts the connection
+            });
+            assertEquals(FileTransferException.Kind.BINDING_CHANGED,
+                    failed(client(cut, current), rec.fileId(), outDir().resolve("b.pdf"), null, null).kind());
+
+            assertEquals(FileTransferException.Kind.BINDING_CHANGED,
+                    failed(client(cut, current), rec.fileId(), outDir().resolve("c.pdf"), null, null).kind());
+            assertEquals(1, cut.accepted.get(), "a stale binding is refused before connecting");
+        }
+
+        @Test
+        void repeatedDownloadsLeaveNoTemporaryFilesOrOpenConnections() throws Exception {
+            byte[] content = random(50_000, 31);
+            FileRecord rec = record("a.pdf", content);
+            AtomicInteger n = new AtomicInteger();
+            ScriptedServer server = new ScriptedServer(c -> {
+                JsonObject req = c.readRequest();
+                c.send(FileProtocol.buildSendingResponse(id(req), rec));
+                if (n.incrementAndGet() % 2 == 0) {
+                    c.sendRaw(content);
+                    c.expectClientClose(); // a successful client closes its side after exactly `size` bytes
+                } else {
+                    c.sendRaw(java.util.Arrays.copyOf(content, 10_000));
+                    c.events.add("CLOSED by server after a truncated body");
+                }
+            });
+            Path dir = outDir();
+            int ok = 0;
+            for (int i = 0; i < 20; i++) {
+                try {
+                    client(server).download(BINDING, rec.fileId(), dir.resolve("copy-" + i + ".pdf"));
+                    ok++;
+                } catch (FileTransferException e) {
+                    assertEquals(FileTransferException.Kind.CONNECTION_FAILED, e.kind());
+                    assertFalse(e.isOutcomeUncertain());
+                }
+            }
+            assertEquals(10, ok);
+            assertTrue(entries(dir).stream().noneMatch(x -> x.endsWith(".part")), entries(dir).toString());
+            assertEquals(10, entries(dir).size());
+            server.awaitEvent("CLOSED");
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (server.events.stream().filter(e -> e.startsWith("CLOSED")).count() < 20 && System.nanoTime() < deadline) {
+                Thread.sleep(5);
+            }
+            assertEquals(20, server.events.stream().filter(e -> e.startsWith("CLOSED")).count(), "every connection closed");
+            for (String name : entries(dir)) {
+                Files.delete(dir.resolve(name)); // nothing keeps the published files open
+            }
+        }
+    }
+
     @Test
     void constructorValidatesArguments() {
         assertThrows(IllegalArgumentException.class, () -> new FileClient(" ", 45403, MAX, 1, 1, 1, null));

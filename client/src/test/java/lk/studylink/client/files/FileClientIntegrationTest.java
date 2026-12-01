@@ -199,6 +199,95 @@ class FileClientIntegrationTest {
         assertEquals(0, store.committedCount("workshop"));
     }
 
+    private List<String> entries(Path dir) throws IOException {
+        try (Stream<Path> s = Files.list(dir)) {
+            return s.map(x -> x.getFileName().toString()).sorted().toList();
+        }
+    }
+
+    @Test
+    void uploadThenDownloadUnderADifferentNameMatchesByteForByte() throws Exception {
+        RoomBinding amal = join("Amal", "revision");
+        RoomBinding kasun = join("Kasun", "revision");
+        byte[] pdf = random(2_000_000, 41);
+        FileRecord up = client(amal.sessionId()).upload(amal, file("revision.pdf", pdf));
+
+        Path downloads = Files.createDirectories(tempDir.resolve("kasun-downloads"));
+        Path target = downloads.resolve("Revision copy (Kasun).pdf");
+        FileRecord got = client(kasun.sessionId()).download(kasun, up.fileId(), target);
+        assertEquals(up, got);
+        assertArrayEquals(pdf, Files.readAllBytes(target));
+        assertEquals(up.sha256(), FileTransferRules.sha256Hex(target));
+        assertEquals(List.of("Revision copy (Kasun).pdf"), entries(downloads));
+    }
+
+    @Test
+    void unknownAndOtherRoomFilesGetTheSameFileNotFound() throws Exception {
+        RoomBinding inRevision = join("Amal", "revision");
+        FileRecord secret = client(inRevision.sessionId()).upload(inRevision, file("secret.txt", "only revision".getBytes(StandardCharsets.UTF_8)));
+        RoomBinding outsider = join("Nimal", "workshop");
+        Path downloads = Files.createDirectories(tempDir.resolve("nimal"));
+
+        FileTransferException unknown = assertThrows(FileTransferException.class, () -> client(outsider.sessionId())
+                .download(outsider, FileTransferRules.newFileId(), downloads.resolve("a.txt")));
+        FileTransferException otherRoom = assertThrows(FileTransferException.class, () -> client(outsider.sessionId())
+                .download(outsider, secret.fileId(), downloads.resolve("b.txt")));
+        for (FileTransferException e : List.of(unknown, otherRoom)) {
+            assertEquals(FileTransferException.Kind.SERVER_REJECTED, e.kind());
+            assertTrue(e.hasErrorCode("FILE_NOT_FOUND"));
+            assertFalse(e.isOutcomeUncertain());
+        }
+        assertEquals(unknown.getMessage(), otherRoom.getMessage(), "another room's file must look exactly like a missing one");
+        assertEquals(List.of(), entries(downloads));
+    }
+
+    @Test
+    void roomSwitchDuringADownloadPublishesNothing() throws Exception {
+        RoomBinding b = join("Amal", "netprog");
+        FileRecord up = client(b.sessionId()).upload(b, file("big.pdf", random(5_000_000, 42)));
+        Path downloads = Files.createDirectories(tempDir.resolve("switch"));
+        FileTransferException e = assertThrows(FileTransferException.class, () -> client(b.sessionId()).download(b,
+                up.fileId(), downloads.resolve("big.pdf"), (done, total) -> {
+                    if (done >= 2 * FileClient.TRANSFER_BUFFER_BYTES
+                            && registry.currentBinding(b.sessionId()).map(b::equals).orElse(false)) {
+                        try {
+                            registry.joinRoom(b.sessionId(), "workshop"); // the server's listener closes the download
+                        } catch (Exception ex) {
+                            throw new IllegalStateException(ex);
+                        }
+                    }
+                }, null));
+        assertEquals(FileTransferException.Kind.BINDING_CHANGED, e.kind(), e.getMessage());
+        assertFalse(e.isOutcomeUncertain());
+        assertEquals(List.of(), entries(downloads), "no partial or unverified file is published");
+        waitUntil(() -> server.openConnectionCount() == 0, "server released the download");
+    }
+
+    @Test
+    void cancelledDownloadCleansUpAndTheServerStaysUsable() throws Exception {
+        RoomBinding b = join("Amal", "netprog");
+        byte[] content = random(4_000_000, 43);
+        FileRecord up = client(b.sessionId()).upload(b, file("big.pdf", content));
+        Path downloads = Files.createDirectories(tempDir.resolve("cancel"));
+        TransferCancellation cancel = new TransferCancellation();
+        FileTransferException e = assertThrows(FileTransferException.class, () -> client(b.sessionId()).download(b,
+                up.fileId(), downloads.resolve("big.pdf"), (done, total) -> {
+                    if (done >= FileClient.TRANSFER_BUFFER_BYTES) {
+                        cancel.cancel();
+                    }
+                }, cancel));
+        assertEquals(FileTransferException.Kind.CANCELLED, e.kind());
+        assertFalse(e.isOutcomeUncertain());
+        assertEquals(List.of(), entries(downloads));
+        waitUntil(() -> server.openConnectionCount() == 0, "server released the cancelled download");
+
+        // A failed download has no server-side effect: list and download again normally.
+        assertEquals(List.of(up), client(b.sessionId()).list(b));
+        Path again = downloads.resolve("big.pdf");
+        client(b.sessionId()).download(b, up.fileId(), again);
+        assertArrayEquals(content, Files.readAllBytes(again));
+    }
+
     @Test
     void forRoomClientUsesTheControlHostAndAdvertisedFilesPort() throws Exception {
         try (RoomControlServer rooms = new RoomControlServer("127.0.0.1", 0, config, registry);

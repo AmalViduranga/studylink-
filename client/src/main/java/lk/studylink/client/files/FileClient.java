@@ -8,9 +8,15 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -28,8 +34,8 @@ import lk.studylink.shared.protocol.FrameCodec;
 import lk.studylink.shared.protocol.FrameFormatException;
 
 /**
- * Blocking client for Member 3's file-transfer service (protocol.md §3.4): {@code FILE_LIST} and
- * {@code FILE_PUT}. Downloads ({@code FILE_GET}) arrive in stage S11.
+ * Blocking client for Member 3's file-transfer service (protocol.md §3.4): {@code FILE_LIST},
+ * {@code FILE_PUT} and verified {@code FILE_GET} downloads.
  *
  * <p>Every call opens one fresh TCP connection, performs exactly one operation and closes it. Calls are
  * blocking and must run off the Swing event dispatch thread; an instance is immutable and thread-safe, so
@@ -293,6 +299,236 @@ public final class FileClient {
         } catch (IOException e) {
             // socket.close() from try-with-resources, or setSoTimeout
             throw failureAfter(cancellation, binding, "The upload connection failed", e, false);
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // FILE_GET
+    // ---------------------------------------------------------------------------------------------
+
+    /** Downloads without progress reporting or cancellation. */
+    public FileRecord download(RoomBinding binding, String fileId, Path target) throws FileTransferException {
+        return download(binding, fileId, target, TransferProgressListener.NONE, null);
+    }
+
+    /**
+     * Downloads a committed file of {@code binding}'s room to {@code target}. Only bytes whose exact size
+     * and SHA-256 match the server's record are ever published, and an existing file is never overwritten.
+     * <ol>
+     *   <li>Local checks (before any connection): a well-formed {@code fileId}; the parent of {@code target}
+     *       exists and is a directory; {@code target} does not exist.</li>
+     *   <li>{@code FILE_GET}, then the {@code SENDING} header is parsed strictly. Its record must have the
+     *       requested {@code fileId} and a size within {@code maxFileSizeBytes}.</li>
+     *   <li>Exactly {@code size} raw bytes are read in {@value #TRANSFER_BUFFER_BYTES}-byte chunks into a
+     *       unique {@code .part} file next to {@code target}. The SHA-256 is computed on the way, then the
+     *       file is fsynced and closed. Nothing is read beyond {@code size}.</li>
+     *   <li>The digest is compared, then cancellation and the room binding are re-checked.</li>
+     *   <li>Publication: {@link Files#createLink} ({@code target} → {@code .part}) fails atomically if
+     *       {@code target} exists, on both NTFS and POSIX file systems, and makes the complete file appear
+     *       in one step. Only where hard links are unsupported (for example FAT32) does it fall back to
+     *       {@link Files#move} <em>without</em> {@code REPLACE_EXISTING}. That is an atomic, non-replacing
+     *       rename on Windows, and a check-then-rename with a tiny race window on POSIX.</li>
+     * </ol>
+     * The {@code .part} file is deleted on every path. A failed download has no server-side effect, so it
+     * is never outcome-uncertain and may simply be tried again (there is no automatic retry).
+     *
+     * @param target       destination file; its name may differ from the server's display name
+     * @param progress     receives {@code (written, size)} on the calling thread; non-decreasing, ends at {@code size}
+     * @param cancellation optional; {@link TransferCancellation#cancel()} aborts the download
+     * @return the server's record of the downloaded file
+     * @throws FileTransferException {@code LOCAL_VALIDATION}, {@code SERVER_REJECTED} (for example
+     *                               {@code FILE_NOT_FOUND}, {@code STALE_BINDING}, {@code BUSY}),
+     *                               {@code PROTOCOL_VIOLATION} (including a digest mismatch),
+     *                               {@code CONNECTION_FAILED}, {@code BINDING_CHANGED}, {@code CANCELLED}
+     *                               or {@code LOCAL_STORAGE_FAILED}
+     */
+    public FileRecord download(
+            RoomBinding binding,
+            String fileId,
+            Path target,
+            TransferProgressListener progress,
+            TransferCancellation cancellation
+    ) throws FileTransferException {
+        Objects.requireNonNull(binding, "binding must not be null");
+        Objects.requireNonNull(fileId, "fileId must not be null");
+        Objects.requireNonNull(target, "target must not be null");
+        TransferProgressListener listener = (progress != null) ? progress : TransferProgressListener.NONE;
+
+        Path destination = inspectDestination(target);
+        if (!FileTransferRules.isValidFileId(fileId)) {
+            throw local(null, "That is not a valid shared-file ID", null);
+        }
+        if (cancellation != null && cancellation.isCancelled()) {
+            throw cancelled(false);
+        }
+        requireStillCurrent(binding, false);
+
+        String requestId = newRequestId("g");
+        Path part = null;
+        Socket socket;
+        try {
+            socket = connect(cancellation);
+        } catch (IOException e) {
+            throw failureAfter(cancellation, binding, "Could not connect to the file service", e, false);
+        }
+        try (socket) {
+            InputStream in = socket.getInputStream(); // unbuffered: the raw bytes follow the SENDING frame directly
+            OutputStream out = new BufferedOutputStream(socket.getOutputStream());
+            try {
+                sendFrame(out, FileProtocol.buildGetRequest(requestId, binding, fileId));
+            } catch (IOException e) {
+                throw failureAfter(cancellation, binding, "Could not send the download request", e, false);
+            }
+
+            JsonObject header;
+            try {
+                header = readFrame(in, "the download header", false);
+            } catch (FileTransferException e) {
+                throw reclassify(e, cancellation, binding);
+            }
+            FileRecord record;
+            try {
+                record = FileProtocol.parseSendingResponse(header, requestId);
+            } catch (FileProtocolException e) {
+                throw serverRejected(e, false);
+            } catch (FrameFormatException e) {
+                throw protocolViolation("The server sent an invalid download header", e, false);
+            }
+            if (!record.fileId().equals(fileId)) {
+                throw protocolViolation("The server sent a different file than the one requested", null, false);
+            }
+            if (record.size() > maxFileSizeBytes) {
+                throw protocolViolation("The server announced a file larger than the " + maxFileSizeBytes
+                        + "-byte limit", null, false);
+            }
+
+            try {
+                part = Files.createTempFile(destination.getParent(), ".studylink-download-", ".part");
+            } catch (IOException e) {
+                throw localStorage("Could not create a temporary file next to \"" + destination.getFileName() + "\"", e);
+            }
+            socket.setSoTimeout(ioTimeoutMs);
+            listener.onProgress(0L, record.size());
+            String actualSha = receiveInto(in, part, record.size(), listener, cancellation, binding);
+            if (!actualSha.equals(record.sha256())) {
+                throw protocolViolation("The downloaded file failed its integrity check (SHA-256 mismatch);"
+                        + " nothing was saved", null, false);
+            }
+            if (cancellation != null && cancellation.isCancelled()) {
+                throw cancelled(false);
+            }
+            requireStillCurrent(binding, false);
+            publish(part, destination);
+            return record;
+        } catch (IOException e) {
+            // socket close or setSoTimeout
+            throw failureAfter(cancellation, binding, "The download connection failed", e, false);
+        } finally {
+            deletePartQuietly(part);
+        }
+    }
+
+    /** Resolves and checks the destination before any network traffic. */
+    private static Path inspectDestination(Path target) throws FileTransferException {
+        Path destination = target.toAbsolutePath().normalize();
+        Path parent = destination.getParent();
+        Path fileName = destination.getFileName();
+        if (parent == null || fileName == null || fileName.toString().isBlank()) {
+            throw local(null, "Choose a file name to save the download as", null);
+        }
+        if (!Files.isDirectory(parent)) {
+            throw local(null, "The folder chosen for \"" + fileName + "\" does not exist", null);
+        }
+        if (Files.exists(destination, LinkOption.NOFOLLOW_LINKS)) {
+            throw local(null, "A file named \"" + fileName + "\" already exists; choose another name", null);
+        }
+        return destination;
+    }
+
+    /** Reads exactly {@code size} bytes into {@code part}, fsyncs it, and returns the SHA-256 of what was written. */
+    private String receiveInto(
+            InputStream in,
+            Path part,
+            long size,
+            TransferProgressListener listener,
+            TransferCancellation cancellation,
+            RoomBinding binding
+    ) throws FileTransferException {
+        MessageDigest digest = FileTransferRules.newSha256();
+        byte[] buffer = new byte[TRANSFER_BUFFER_BYTES];
+        long received = 0L;
+        try (FileChannel channel = FileChannel.open(part, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)) {
+            while (received < size) {
+                int n;
+                try {
+                    n = in.read(buffer, 0, (int) Math.min(buffer.length, size - received));
+                } catch (IOException e) {
+                    throw failureAfter(cancellation, binding,
+                            "The download stopped after " + received + " of " + size + " bytes", e, false);
+                }
+                if (n < 0) {
+                    throw failureAfter(cancellation, binding,
+                            "The server closed the connection after " + received + " of " + size + " bytes", null, false);
+                }
+                ByteBuffer chunk = ByteBuffer.wrap(buffer, 0, n);
+                try {
+                    while (chunk.hasRemaining()) {
+                        channel.write(chunk);
+                    }
+                } catch (IOException e) {
+                    throw localStorage("Could not write the download to disk", e);
+                }
+                digest.update(buffer, 0, n);
+                received += n;
+                listener.onProgress(received, size);
+            }
+            try {
+                channel.force(true);
+            } catch (IOException e) {
+                throw localStorage("Could not write the download to disk", e);
+            }
+        } catch (IOException e) {
+            throw localStorage("Could not write the download to disk", e);
+        }
+        return FileTransferRules.toHex(digest.digest());
+    }
+
+    /** Publishes the verified {@code part} at {@code destination} without ever replacing an existing file. */
+    private static void publish(Path part, Path destination) throws FileTransferException {
+        try {
+            Files.createLink(destination, part); // atomic, never replaces (link(2) / CreateHardLink)
+            return;
+        } catch (FileAlreadyExistsException e) {
+            throw destinationTaken(destination, e);
+        } catch (UnsupportedOperationException | IOException linkUnsupported) {
+            // Hard links unavailable (for example FAT32 or some network shares): use a non-replacing rename.
+        }
+        try {
+            Files.move(part, destination); // no REPLACE_EXISTING: refuses an existing destination
+        } catch (FileAlreadyExistsException e) {
+            throw destinationTaken(destination, e);
+        } catch (IOException e) {
+            throw localStorage("Could not save \"" + destination.getFileName() + "\"", e);
+        }
+    }
+
+    private static FileTransferException destinationTaken(Path destination, Throwable cause) {
+        return new FileTransferException(FileTransferException.Kind.LOCAL_VALIDATION, null,
+                "A file named \"" + destination.getFileName() + "\" appeared while downloading; it was left"
+                        + " untouched and the download was not saved", cause, false);
+    }
+
+    private static FileTransferException localStorage(String message, Throwable cause) {
+        return new FileTransferException(FileTransferException.Kind.LOCAL_STORAGE_FAILED, null, message, cause, false);
+    }
+
+    private static void deletePartQuietly(Path part) {
+        if (part != null) {
+            try {
+                Files.deleteIfExists(part);
+            } catch (IOException ignored) {
+                // best effort; the .part file is a hidden-style temporary next to the destination
+            }
         }
     }
 

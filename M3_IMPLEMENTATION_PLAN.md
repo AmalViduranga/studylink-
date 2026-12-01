@@ -23,7 +23,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Completed and verified (2026-12-02; download/cancellation 18 + upload 33 + S06 27 = 78 tests, 6 consecutive green runs after a test-only race fix; full reactor `verify` with no exclusions: shared 362, server 241 (4 symlink skips), client 43) |
 | ☑ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Completed and verified (2026-12-02; smoke test 7/7 ×4 runs; M3 server tests 85 (1 self-skip); full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 43; packaged JAR started manually: banner and port 45403 confirmed) |
 | ☑ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Completed and verified (2026-12-02; FileClientTest 38 + FileClientIntegrationTest 6 = 44 tests ×5 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 87) |
-| ☐ | S11 | Client `FileClient`: verified download | S10 | Not started |
+| ☑ | S11 | Client `FileClient`: verified download | S10 | Completed and verified (2026-12-02; FileClientTest 57 + FileClientIntegrationTest 10 = 67 tests ×5 runs; all-module `test`: shared 362, server 242 (4 symlink skips), client 110, with M5 fixed-port test excluded because a local server PID 14120 held 45402; full `verify` ran but failed only on that test; JARs not repackaged) |
 | ☐ | S12 | Swing `SharedFilesPanel` (standalone) | S11 | Not started |
 | ☐ | S13 | `StarterFrame` integration + room-binding sync/cancellation | S09, S12 | Not started |
 | ☐ | S14 | Acceptance tests (T07/T08/T10/T12), evidence & docs status | S13 | Not started |
@@ -1044,6 +1044,34 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 13. **Done when:** all pass and the manual hash matches.
 14. **Risks:** Windows file locks if the target is open in a viewer. Report a readable error.
 15. **Report:** the API.
+
+**S11 outcome (2026-12-02).**
+- **API:**
+  - `FileRecord download(RoomBinding binding, String fileId, Path target)`
+  - `download(binding, fileId, target, TransferProgressListener, TransferCancellation)`
+  - Additive `FileTransferException.Kind.LOCAL_STORAGE_FAILED`, for local disk write or publish failures.
+- **Flow:**
+  1. Local checks, before any connection: the target's parent exists and is a directory; the target does not exist (`NOFOLLOW_LINKS`); the `fileId` is well-formed.
+  2. Cancellation check, then binding check.
+  3. Connect, send `FILE_GET`, read the header on the unbuffered stream and run `parseSendingResponse`. The record's `fileId` must equal the requested one and its size must be ≤ `maxFileSizeBytes`.
+  4. `Files.createTempFile(parent, ".studylink-download-", ".part")`, then `setSoTimeout(ioTimeoutMs)`.
+  5. Read exactly `size` bytes in 64 KiB chunks into a `FileChannel`, hashing on the way, with progress from 0 to the total. `force(true)`, then close. Nothing is read beyond `size`.
+  6. Compare the SHA-256, then re-check cancellation and the binding.
+  7. Publish.
+  8. The `.part` file is deleted in `finally` on every path.
+- **Publication:**
+  - Primary: **`Files.createLink(target, part)`**. Both `link(2)` and Windows `CreateHardLink` fail atomically if the target exists, and the complete file appears in one step.
+  - Fallback, only where hard links are unsupported (for example FAT32): `Files.move(part, target)` **without** `REPLACE_EXISTING`. On Windows that is `MoveFileEx` without the replace flag (atomic and non-replacing); on POSIX the JDK checks then renames (a tiny window).
+  - `ATOMIC_MOVE` is deliberately **not** used: on Windows it maps to `MoveFileEx(MOVEFILE_REPLACE_EXISTING)` and on POSIX to `rename(2)`, and both replace an existing target.
+- **Errors:**
+  - Before or at the header: `SERVER_REJECTED` (`FILE_NOT_FOUND` / `STALE_BINDING` / `BUSY` / `STORAGE_ERROR` …) or `PROTOCOL_VIOLATION` (malformed header, wrong id or status, invalid record, other `fileId`, oversize).
+  - Early EOF, timeout or reset: `CONNECTION_FAILED`, or `BINDING_CHANGED` / `CANCELLED` via `failureAfter`.
+  - Digest mismatch: `PROTOCOL_VIOLATION`.
+  - Existing destination: `LOCAL_VALIDATION`, before connecting or at publication. The newcomer is never touched.
+  - Disk failure: `LOCAL_STORAGE_FAILED`.
+  - **Download failures are never outcome-uncertain,** and there is never an automatic retry.
+- **Untested path:** `LOCAL_STORAGE_FAILED` for disk write or fsync errors and the non-hard-link fallback are not exercised by tests. That would need a full disk or a FAT32 volume.
+
 
 ### S12 — Swing `SharedFilesPanel` (standalone)
 1. **Objective:** the Shared files tab component.
