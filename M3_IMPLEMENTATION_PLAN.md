@@ -22,7 +22,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S07 | Server FILE_PUT upload pipeline | S06 | Completed and verified (2026-12-02; upload 29 + S06 27 tests ×6 runs; full reactor `verify` with no exclusions: shared 362, server 219 (4 symlink skips), client 43) |
 | ☑ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Completed and verified (2026-12-02; download/cancellation 18 + upload 33 + S06 27 = 78 tests, 6 consecutive green runs after a test-only race fix; full reactor `verify` with no exclusions: shared 362, server 241 (4 symlink skips), client 43) |
 | ☑ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Completed and verified (2026-12-02; smoke test 7/7 ×4 runs; M3 server tests 85 (1 self-skip); full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 43; packaged JAR started manually: banner and port 45403 confirmed) |
-| ☐ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Not started |
+| ☑ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Completed and verified (2026-12-02; FileClientTest 38 + FileClientIntegrationTest 6 = 44 tests ×5 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 87) |
 | ☐ | S11 | Client `FileClient`: verified download | S10 | Not started |
 | ☐ | S12 | Swing `SharedFilesPanel` (standalone) | S11 | Not started |
 | ☐ | S13 | `StarterFrame` integration + room-binding sync/cancellation | S09, S12 | Not started |
@@ -977,6 +977,49 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 13. **Done when:** tests pass and the manual jshell upload is visible on disk with a matching hash.
 14. **Risks:** client timeouts versus server queue waits. The `ioTimeoutMs` default must exceed the expected queue wait (e.g. 30 s).
 15. **Report:** the exact API and the updated jshell snippet.
+
+**S10 outcome (2026-12-02).**
+- **Files** (all in `client/files`):
+  - `FileClient.java`
+  - `FileTransferException.java`
+  - `TransferProgressListener.java`
+  - `TransferCancellation.java`
+  - Tests: `FileClientTest` (38, scripted loopback server) and `FileClientIntegrationTest` (6, real `FileTransferServer` / `RoomFileStore` / `RoomSessionRegistry` / `RoomControlServer` + `RoomClient`).
+- **API:**
+  - Construction:
+    - `new FileClient(String host, int port, StudyLinkConfig config)`, with no room tracking.
+    - `new FileClient(host, port, config, Supplier<Optional<RoomBinding>> currentBinding)`.
+    - **`FileClient.forRoomClient(RoomClient, StudyLinkConfig)`**: the control connection's host, the `HELLO`-advertised `filesTcp` (otherwise `config.filesPort()`), and `roomClient::currentBinding`. It throws `IllegalStateException` if the room client is not connected.
+  - Operations:
+    - `List<FileRecord> list(RoomBinding)`, returning an immutable list.
+    - `FileRecord upload(RoomBinding, Path)`.
+    - `upload(binding, path, TransferProgressListener)`.
+    - `upload(binding, path, TransferProgressListener, TransferCancellation)`.
+  - Accessors: `host()`, `port()`, `maxFileSizeBytes()`.
+  - Constants: `DEFAULT_CONNECT_TIMEOUT_MS = 3000` (from `RoomClient`), `DEFAULT_FIRST_RESPONSE_TIMEOUT_MS = 60000` (allows for queueing), `DEFAULT_IO_TIMEOUT_MS = 30000` (per read after `READY` and while waiting for `COMMITTED`), `TRANSFER_BUFFER_BYTES = 65536`.
+- **Errors:** `FileTransferException(Kind, errorCode, message, cause, outcomeUncertain)`.
+  - `Kind` is one of `LOCAL_VALIDATION`, `SERVER_REJECTED`, `PROTOCOL_VIOLATION`, `CONNECTION_FAILED`, `BINDING_CHANGED`, `SOURCE_CHANGED`, `CANCELLED`.
+  - `errorCode()` is an `Optional` protocol code. Also `isBusy()` and `isOutcomeUncertain()`.
+  - Messages never contain local absolute paths.
+- **Upload:**
+  1. Local checks: `Files.isRegularFile` (it follows links: the user chose the file, and it is only read), then `validateDisplayName` on the file name, `validateSize(size, config.maxFileSizeBytes())`, a streamed `sha256Hex`, and a size re-check.
+  2. Binding check (supplier).
+  3. Connect (3 s), then send `FILE_PUT` and flush.
+  4. Read `READY` on the unbuffered stream (60 s). A rejection means no byte is sent.
+  5. Stream exactly `size` bytes in 64 KiB chunks, with progress.
+     - A short source file → `SOURCE_CHANGED`, socket closed without flushing.
+     - A longer file is never read past `size`.
+     - A write failure → read one error frame within a 2 s grace period → `SERVER_REJECTED`, or `CONNECTION_FAILED` / `BINDING_CHANGED` / `CANCELLED`.
+  6. Read `COMMITTED` (30 s). A loss here → `outcomeUncertain = true` ("Refresh the file list before trying again"), and there is **never an automatic retry**.
+  7. The receipt must match the name, size and digest, or `PROTOCOL_VIOLATION` (uncertain).
+  8. Re-check the binding → `BINDING_CHANGED` if the user left the room.
+- **List:** binding check → `FILE_LIST` → `parseListResponse` (strict) → reject a different `roomId` → binding re-check → return.
+- **How S12 should use it:**
+  - Create the client with `FileClient.forRoomClient(roomClient, config)` once per connection.
+  - Run `list` / `upload` on a background executor, never on the EDT.
+  - Marshal `TransferProgressListener` callbacks with `invokeLater`.
+  - Keep one `TransferCancellation` per transfer and call `cancel()` on room switch, leave or dispose.
+  - On `isOutcomeUncertain()`, refresh the list before offering a retry; on `isBusy()`, offer a retry after a short wait.
 
 ### S11 — Client verified download
 1. **Objective:** `FileRecord download(RoomBinding, String fileId, Path target, TransferProgressListener[, TransferCancellation])`.
