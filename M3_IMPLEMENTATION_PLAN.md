@@ -21,7 +21,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S06 | Server `FileTransferServer`: lifecycle, 4+8 pool, BUSY, dispatch, FILE_LIST | S03, S05 | Completed and verified (2026-12-02; FileTransferServerTest 27/27 ×6 runs; all-module `test`: shared 362, server 189 (4 symlink skips), client 43, with M5's fixed-port test excluded because a local server held 45402) |
 | ☑ | S07 | Server FILE_PUT upload pipeline | S06 | Completed and verified (2026-12-02; upload 29 + S06 27 tests ×6 runs; full reactor `verify` with no exclusions: shared 362, server 219 (4 symlink skips), client 43) |
 | ☑ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Completed and verified (2026-12-02; download/cancellation 18 + upload 33 + S06 27 = 78 tests, 6 consecutive green runs after a test-only race fix; full reactor `verify` with no exclusions: shared 362, server 241 (4 symlink skips), client 43) |
-| ☐ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Not started |
+| ☑ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Completed and verified (2026-12-02; smoke test 7/7 ×4 runs; M3 server tests 85 (1 self-skip); full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 43; packaged JAR started manually: banner and port 45403 confirmed) |
 | ☐ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Not started |
 | ☐ | S11 | Client `FileClient`: verified download | S10 | Not started |
 | ☐ | S12 | Swing `SharedFilesPanel` (standalone) | S11 | Not started |
@@ -910,6 +910,38 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 13. **Done when:** all of the above pass.
 14. **Risks:** `ServerStarterAndSocketSmokeTest` is M1's file. Keep the edit minimal and report it.
 15. **Report:** the forwardable note for M1.
+
+**S09 outcome (2026-12-02).**
+- **Files:**
+  - `server/ServerMain.java`: start order, rollback, shutdown, banner and recovery summary.
+  - `server/src/test/.../ServerStarterAndSocketSmokeTest.java` (M1-owned; minimal edit, see below).
+- **Start order** (D9, as implemented):
+  1. Rooms (`RoomControlServer.start`).
+  2. Chat (`ChatServer.start`).
+  3. `new RoomFileStore(config)` (recovery) → `new FileTransferServer(config, registry, store)` → `start()`.
+  4. Discovery (`DiscoveryServer.start`).
+  - The store is created **after** the rooms and chat ports are bound, so a duplicate launch (for example with the rooms port occupied) fails before its recovery can clear a running server's staging.
+- **Rollback:**
+  - A store failure (`IOException` / `IllegalArgumentException`) closes chat and rooms. It prints `[studylink-server] Failed to initialize file storage in <absolute data.dir>: <message> (cause: …)` and exits with code 1.
+  - A files bind failure closes files, chat and rooms. It prints `Failed to bind TCP file-transfer service on host:port: …` and exits with code 1.
+  - A discovery failure closes discovery, then files, chat and rooms.
+  - Discovery is never started after an earlier failure, and no banner is printed.
+- **Shutdown** (the hook and the normal `finally` path, both idempotent): discovery → files (which also removes its invalidation listener) → chat → rooms.
+  - It prints `TCP file-transfer service stopped (host:port).`
+- **Banner:**
+  - `Durable data dir` shows the store's absolute root.
+  - M3 row: `M3 files | port <config> | … | LISTENING on <host>:<bound port>`.
+  - `[studylink-server] TCP file-transfer service listening on <host>:<bound port> (data: <absolute path>)`.
+  - `[studylink-server] File store recovery: N file(s) recovered {room=n,…}, M invalid bundle(s) removed, K incomplete upload(s) cleared` (counts only; per-bundle reasons are in the store's WARNING log).
+- **Ports:** `FileTransferServer(config, …)` binds `server.host:port.files`. The default (45403) is unchanged. `HELLO` still advertises `config.filesPort()`, which the smoke test asserts.
+- **Smoke-test edit (M1-owned file):**
+  - `writeTempConfigWithPorts` now writes a per-config absolute `data.dir` under `@TempDir` (previously `var/room-files`, relative to the working directory).
+  - The subprocess test asserts the M3 listening line and banner row, a TCP connect, and `FILE_LIST`.
+  - The in-process test does HELLO/JOIN → `FILE_LIST` (and checks the advertised `filesTcp`), checks the `@TempDir` data layout, the stopped line, port release, no surviving `studylink-files-*` threads, and that no `var/` was created.
+  - Two new tests: files port occupied → exit code 1, rooms and chat released, discovery UDP port never bound; `data.dir` is a regular file → exit code 1 with the root cause shown, all ports free, the file untouched.
+- **Known notes:**
+  - Two server processes configured with the same `data.dir` **and** different ports would both run recovery on one directory. A data-dir lock file would prevent that (future M3 hardening; not added because S09 must not change `RoomFileStore`).
+  - The store's own INFO recovery log line duplicates the banner summary on stderr.
 
 ### S10 — Client `FileClient`: core, list, upload
 1. **Objective:** the client network layer for list and upload.

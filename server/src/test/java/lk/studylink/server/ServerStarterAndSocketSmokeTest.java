@@ -40,6 +40,7 @@ import java.util.concurrent.TimeUnit;
 import lk.studylink.shared.model.ChatEvent;
 import lk.studylink.shared.model.RoomBinding;
 import lk.studylink.shared.protocol.ChatProtocol;
+import lk.studylink.shared.protocol.FileProtocol;
 import lk.studylink.shared.protocol.FrameCodec;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -133,9 +134,20 @@ class ServerStarterAndSocketSmokeTest {
                             + ", output was:\n" + firstServer.capturedOutput()
             );
             assertTrue(firstServer.process().isAlive(), "Server process must stay alive after startup");
+            int filesPort = ports[3];
+            assertTrue(firstServer.awaitOutputContains(
+                            "TCP file-transfer service listening on 127.0.0.1:" + filesPort, 5, TimeUnit.SECONDS),
+                    () -> "Expected the M3 file-transfer listening line, output was:\n" + firstServer.capturedOutput());
+            assertTrue(firstServer.capturedOutput().contains("M3  files      | port " + filesPort),
+                    () -> "Banner must list M3 on its actual port, output was:\n" + firstServer.capturedOutput());
+            try (Socket filesProbe = new Socket()) {
+                filesProbe.connect(new InetSocketAddress("127.0.0.1", filesPort), SOCKET_TIMEOUT_MS);
+                assertTrue(filesProbe.isConnected(), "file-transfer port must accept TCP connections");
+            }
 
             // 1. Verify HELLO, LIST_ROOMS, JOIN, and live NIO chat over real loopback TCP sockets
             verifyHelloListRoomsAndLiveChat(roomsPort, chatPort, "Amal");
+            verifyFileListThroughServer(roomsPort, filesPort, "Sunil");
 
             // 2. While firstServer is still holding roomsPort, a second launch on the same port must fail clearly
             ManagedServerProcess occupiedServer = startServerSubprocess(configFile);
@@ -247,18 +259,93 @@ class ServerStarterAndSocketSmokeTest {
 
             assertTrue(listeningLatch.await(3, TimeUnit.SECONDS));
             verifyHelloListRoomsAndLiveChat(roomsPort, chatPort, "Amal");
+            int filesPort = ports[3];
+            verifyFileListThroughServer(roomsPort, filesPort, "Kasun");
+            Path dataDir = dataDirPathFor("inprocess-live.properties");
+            assertTrue(Files.isDirectory(dataDir.resolve("staging")), "file store created under @TempDir");
+            for (String room : List.of("netprog", "revision", "workshop")) {
+                assertTrue(Files.isDirectory(dataDir.resolve("rooms").resolve(room)));
+            }
 
             stopSignal.countDown();
-            assertEquals(0, exitCodeFuture.get(3, TimeUnit.SECONDS));
+            assertEquals(0, exitCodeFuture.get(10, TimeUnit.SECONDS));
             String stdout = out.toString(StandardCharsets.UTF_8);
             assertTrue(stdout.contains("TCP room-control service listening on 127.0.0.1:" + roomsPort));
             assertTrue(stdout.contains("NIO live room-chat service listening on 127.0.0.1:" + chatPort));
+            assertTrue(stdout.contains("TCP file-transfer service listening on 127.0.0.1:" + filesPort
+                    + " (data: " + dataDir.toAbsolutePath().normalize() + ")"), () -> "stdout was:\n" + stdout);
+            assertTrue(stdout.contains("File store recovery: 0 file(s) recovered"), () -> "stdout was:\n" + stdout);
             assertTrue(stdout.contains("TCP room-control service stopped (127.0.0.1:" + roomsPort + ")."));
             assertTrue(stdout.contains("NIO live room-chat service stopped (127.0.0.1:" + chatPort + ")."));
+            assertTrue(stdout.contains("TCP file-transfer service stopped (127.0.0.1:" + filesPort + ")."));
+            assertTrue(tcpPortIsFree(filesPort), "files port must be released on shutdown");
+            assertFalse(fileServiceThreadsAlive(filesPort), "no studylink-files-* thread may survive shutdown");
+            assertFalse(Files.exists(Path.of("var")), "the smoke test must never create a working-directory var/");
         } finally {
             stopSignal.countDown();
             runner.shutdownNow();
         }
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    void serverMainRollsBackWhenTheFilesPortIsOccupiedAndNeverStartsDiscovery() throws Exception {
+        int[] ports = reserveDistinctLoopbackPorts(5);
+        int discoveryPort = ports[0];
+        int roomsPort = ports[1];
+        int chatPort = ports[2];
+        int filesPort = ports[3];
+        Path configFile = writeTempConfigWithPorts("files-occupied.properties", ports);
+
+        try (ServerSocket occupiedFiles = new ServerSocket(filesPort, 10, InetAddress.getByName("127.0.0.1"))) {
+            assertTrue(occupiedFiles.isBound());
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            ByteArrayOutputStream err = new ByteArrayOutputStream();
+            int code = ServerMain.run(
+                    new String[]{"--config", configFile.toString()},
+                    new PrintStream(out, true, StandardCharsets.UTF_8),
+                    new PrintStream(err, true, StandardCharsets.UTF_8)
+            );
+            assertEquals(1, code, "occupied files port must fail startup");
+            String errText = err.toString(StandardCharsets.UTF_8);
+            assertTrue(errText.contains("Failed to bind TCP file-transfer service on 127.0.0.1:" + filesPort),
+                    () -> "stderr was:\n" + errText);
+            String outText = out.toString(StandardCharsets.UTF_8);
+            assertFalse(outText.contains("listening on"), () -> "no success banner may be printed:\n" + outText);
+        }
+        assertTrue(tcpPortIsFree(roomsPort), "rooms port rolled back");
+        assertTrue(tcpPortIsFree(chatPort), "chat port rolled back");
+        assertTrue(udpPortIsFree(discoveryPort), "discovery must not have been started");
+        assertFalse(fileServiceThreadsAlive(filesPort), "file service threads cleaned up after the bind failure");
+    }
+
+    @Test
+    @Timeout(value = 15, unit = TimeUnit.SECONDS)
+    void serverMainRollsBackWhenFileStorageCannotBeInitialized() throws Exception {
+        int[] ports = reserveDistinctLoopbackPorts(5);
+        Path configFile = writeTempConfigWithPorts("bad-storage.properties", ports);
+        Path dataDir = dataDirPathFor("bad-storage.properties");
+        Files.writeString(dataDir, "a regular file where the data directory should be");
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        int code = ServerMain.run(
+                new String[]{"--config", configFile.toString()},
+                new PrintStream(out, true, StandardCharsets.UTF_8),
+                new PrintStream(err, true, StandardCharsets.UTF_8)
+        );
+        assertEquals(1, code, "unusable data.dir must fail startup");
+        String errText = err.toString(StandardCharsets.UTF_8);
+        assertTrue(errText.contains("Failed to initialize file storage in " + dataDir.toAbsolutePath().normalize()),
+                () -> "stderr was:\n" + errText);
+        assertTrue(errText.contains("not a directory"), () -> "root cause must be visible:\n" + errText);
+        assertFalse(out.toString(StandardCharsets.UTF_8).contains("listening on"));
+        assertTrue(tcpPortIsFree(ports[1]), "rooms port rolled back");
+        assertTrue(tcpPortIsFree(ports[2]), "chat port rolled back");
+        assertTrue(tcpPortIsFree(ports[3]), "files port never bound");
+        assertTrue(udpPortIsFree(ports[0]), "discovery must not have been started");
+        assertEquals("a regular file where the data directory should be", Files.readString(dataDir),
+                "a failed startup must not modify the operator's data path");
     }
 
     @Test
@@ -493,13 +580,99 @@ class ServerStarterAndSocketSmokeTest {
                 port.chat=%d
                 port.files=%d
                 port.notes=%d
-                data.dir=var/room-files
+                data.dir=%s
                 tls.protocol=TLSv1.3
                 tls.serverStore=local/host.p12
                 tls.clientTrustStore=local/host-trust.p12
-                """.formatted(ports[0], ports[1], ports[2], ports[3], ports[4]);
+                """.formatted(ports[0], ports[1], ports[2], ports[3], ports[4], dataDirFor(fileName));
         Files.writeString(file, content, StandardCharsets.UTF_8);
         return file;
+    }
+
+    /** M3 (S09): every config gets its own data.dir inside @TempDir, as a forward-slash absolute path. */
+    private String dataDirFor(String configFileName) {
+        return tempDir.resolve("data-" + configFileName.replace(".properties", ""))
+                .toAbsolutePath().toString().replace('\\', '/');
+    }
+
+    private Path dataDirPathFor(String configFileName) {
+        return Path.of(dataDirFor(configFileName));
+    }
+
+    /**
+     * M3 (S09): HELLO + JOIN on the rooms port (kept open so the binding stays current), then a FILE_LIST
+     * on the files port, which must answer with the room's (empty) catalogue.
+     */
+    private static void verifyFileListThroughServer(int roomsPort, int filesPort, String displayName)
+            throws Exception {
+        try (Socket control = new Socket()) {
+            control.connect(new InetSocketAddress("127.0.0.1", roomsPort), SOCKET_TIMEOUT_MS);
+            control.setSoTimeout(SOCKET_TIMEOUT_MS);
+            InputStream in = control.getInputStream();
+            OutputStream out = control.getOutputStream();
+
+            JsonObject hello = new JsonObject();
+            hello.addProperty("v", 1);
+            hello.addProperty("id", "fh-" + displayName);
+            hello.addProperty("op", "HELLO");
+            JsonObject helloData = new JsonObject();
+            helloData.addProperty("displayName", displayName);
+            hello.add("data", helloData);
+            FrameCodec.writeFrame(out, hello);
+            JsonObject helloResp = FrameCodec.readFrame(in);
+            assertNotNull(helloResp);
+            assertTrue(helloResp.get("ok").getAsBoolean(), () -> "HELLO failed: " + helloResp);
+            assertEquals(filesPort, helloResp.getAsJsonObject("data").getAsJsonObject("ports").get("filesTcp").getAsInt(),
+                    "HELLO must advertise the configured files port");
+            String sessionId = helloResp.getAsJsonObject("data").get("sessionId").getAsString();
+
+            JsonObject join = new JsonObject();
+            join.addProperty("v", 1);
+            join.addProperty("id", "fj-" + displayName);
+            join.addProperty("op", "JOIN");
+            JsonObject joinData = new JsonObject();
+            joinData.addProperty("sessionId", sessionId);
+            joinData.addProperty("roomId", "revision");
+            join.add("data", joinData);
+            FrameCodec.writeFrame(out, join);
+            JsonObject joinResp = FrameCodec.readFrame(in);
+            assertNotNull(joinResp);
+            assertTrue(joinResp.get("ok").getAsBoolean(), () -> "JOIN failed: " + joinResp);
+            RoomBinding binding = new RoomBinding(sessionId, "revision",
+                    joinResp.getAsJsonObject("data").get("revision").getAsLong());
+
+            try (Socket files = new Socket()) {
+                files.connect(new InetSocketAddress("127.0.0.1", filesPort), SOCKET_TIMEOUT_MS);
+                files.setSoTimeout(SOCKET_TIMEOUT_MS);
+                FrameCodec.writeFrame(files.getOutputStream(), FileProtocol.buildListRequest("fl-" + displayName, binding));
+                JsonObject listResp = FrameCodec.readFrame(files.getInputStream());
+                FileProtocol.FileListResponse list = FileProtocol.parseListResponse(listResp, "fl-" + displayName);
+                assertEquals("revision", list.roomId());
+                assertEquals(List.of(), list.files());
+            }
+        }
+    }
+
+    private static boolean tcpPortIsFree(int port) {
+        try (ServerSocket probe = new ServerSocket(port, 10, InetAddress.getByName("127.0.0.1"))) {
+            return probe.isBound();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean udpPortIsFree(int port) {
+        try (DatagramSocket probe = new DatagramSocket(new InetSocketAddress(port))) {
+            return probe.isBound();
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private static boolean fileServiceThreadsAlive(int filesPort) {
+        return Thread.getAllStackTraces().keySet().stream()
+                .anyMatch(t -> t.isAlive() && t.getName().startsWith("studylink-files-")
+                        && t.getName().contains("-" + filesPort));
     }
 
     private static ManagedServerProcess startServerSubprocess(Path configFile) throws IOException {
@@ -579,6 +752,18 @@ class ServerStarterAndSocketSmokeTest {
                 return true;
             }
             return listeningLatch.await(timeout, unit) && hasBothListeningLines(roomsEndpoint, chatEndpoint);
+        }
+
+        /** Bounded poll for a line printed after the rooms/chat lines (the banner prints them together). */
+        private boolean awaitOutputContains(String text, long timeout, TimeUnit unit) throws InterruptedException {
+            long deadline = System.nanoTime() + unit.toNanos(timeout);
+            while (!outputBuffer.toString().contains(text)) {
+                if (System.nanoTime() > deadline || !process.isAlive()) {
+                    return outputBuffer.toString().contains(text);
+                }
+                Thread.sleep(20);
+            }
+            return true;
         }
 
         private boolean awaitOutputComplete(long timeout, TimeUnit unit) throws InterruptedException {
