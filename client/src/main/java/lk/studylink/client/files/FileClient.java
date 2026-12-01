@@ -165,14 +165,38 @@ public final class FileClient {
      *                               another room), {@code CONNECTION_FAILED} or {@code BINDING_CHANGED}
      */
     public List<FileRecord> list(RoomBinding binding) throws FileTransferException {
+        return list(binding, null);
+    }
+
+    /**
+     * Like {@link #list(RoomBinding)}, but {@link TransferCancellation#cancel()} aborts a listing that
+     * is still waiting (for example in the server's queue), so a UI never has to wait for it.
+     *
+     * @throws FileTransferException additionally {@code CANCELLED}
+     */
+    public List<FileRecord> list(RoomBinding binding, TransferCancellation cancellation) throws FileTransferException {
         Objects.requireNonNull(binding, "binding must not be null");
+        if (cancellation != null && cancellation.isCancelled()) {
+            throw cancelled(false);
+        }
         requireStillCurrent(binding, false);
         String requestId = newRequestId("l");
-        try (Socket socket = connect(null)) {
+        Socket socket;
+        try {
+            socket = connect(cancellation);
+        } catch (IOException e) {
+            throw failureAfter(cancellation, binding, "Could not list files", e, false);
+        }
+        try (socket) {
             InputStream in = socket.getInputStream();
             OutputStream out = new BufferedOutputStream(socket.getOutputStream());
             sendFrame(out, FileProtocol.buildListRequest(requestId, binding));
-            JsonObject frame = readFrame(in, "the file list", false);
+            JsonObject frame;
+            try {
+                frame = readFrame(in, "the file list", false);
+            } catch (FileTransferException e) {
+                throw reclassify(e, cancellation, binding);
+            }
             FileProtocol.FileListResponse list;
             try {
                 list = FileProtocol.parseListResponse(frame, requestId);
@@ -187,7 +211,7 @@ public final class FileClient {
             requireStillCurrent(binding, false);
             return list.files(); // already immutable (List.copyOf in FileListResponse)
         } catch (IOException e) {
-            throw connectionFailed("Could not list files", e, false);
+            throw failureAfter(cancellation, binding, "Could not list files", e, false);
         }
     }
 

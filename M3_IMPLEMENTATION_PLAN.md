@@ -23,8 +23,8 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S08 | Server FILE_GET download + abort transfers on binding invalidation | S07 | Completed and verified (2026-12-02; download/cancellation 18 + upload 33 + S06 27 = 78 tests, 6 consecutive green runs after a test-only race fix; full reactor `verify` with no exclusions: shared 362, server 241 (4 symlink skips), client 43) |
 | ☑ | S09 | `ServerMain` integration (start/rollback/shutdown/banner) | S08 | Completed and verified (2026-12-02; smoke test 7/7 ×4 runs; M3 server tests 85 (1 self-skip); full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 43; packaged JAR started manually: banner and port 45403 confirmed) |
 | ☑ | S10 | Client `FileClient`: connection core, list, upload | S03, S08 | Completed and verified (2026-12-02; FileClientTest 38 + FileClientIntegrationTest 6 = 44 tests ×5 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 87) |
-| ☑ | S11 | Client `FileClient`: verified download | S10 | Completed and verified (2026-12-02; FileClientTest 57 + FileClientIntegrationTest 10 = 67 tests ×5 runs; all-module `test`: shared 362, server 242 (4 symlink skips), client 110, with M5 fixed-port test excluded because a local server PID 14120 held 45402; full `verify` ran but failed only on that test; JARs not repackaged) |
-| ☐ | S12 | Swing `SharedFilesPanel` (standalone) | S11 | Not started |
+| ☑ | S11 | Client `FileClient`: verified download | S10 | Completed and verified (2026-12-02; FileClientTest 57 + FileClientIntegrationTest 10 = 67 tests ×5 runs; all-module `test`: shared 362, server 242 (4 symlink skips), client 110, with M5 fixed-port test excluded because a local server PID 14120 held 45402; full `verify` ran but failed only on that test; JARs not repackaged; the S12 full `verify` (no exclusions) later covered S11 too and repackaged both JARs) |
+| ☑ | S12 | Swing `SharedFilesPanel` (standalone) | S11 | Completed and verified (2026-12-02; SharedFilesPanelTest 12 + FileClient list-cancel 1, client file/UI tests 80 ×4 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 123; JARs repackaged, check-config OK) |
 | ☐ | S13 | `StarterFrame` integration + room-binding sync/cancellation | S09, S12 | Not started |
 | ☐ | S14 | Acceptance tests (T07/T08/T10/T12), evidence & docs status | S13 | Not started |
 
@@ -1099,6 +1099,37 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 13. **Done when:** tests pass headless.
 14. **Risks:** headless `JFileChooser` throws `HeadlessException`. Use the seams in tests and keep dialogs only in action handlers.
 15. **Report:** the public API and the seams.
+
+**S12 outcome (2026-12-02).**
+- **Files:**
+  - `client/ui/SharedFilesPanel.java` (new).
+  - `client/files/FileClient.java`: additive `list(RoomBinding, TransferCancellation)`; `list(RoomBinding)` delegates to it.
+  - Tests: `SharedFilesPanelTest` (12, headless: real `FileTransferServer` and scripted fake servers; no frame, no `JFileChooser`) and `FileClientTest$ListFiles.aWaitingListCanBeCancelledFromAnotherThread`.
+- **Public API (for S13):**
+  - `new SharedFilesPanel()`
+  - `attachRoom(FileClient, RoomBinding)` and `attachRoom(FileClient, RoomBinding, String roomTitle)`.
+    - The **same binding** only refreshes and swaps in the new client; running transfers continue.
+    - A **different binding** cancels every transfer and listing of the old room, starts a new generation and loads the new list.
+  - `detachRoom()`: cancels everything, clears the panel and disables actions.
+  - `CompletableFuture<Void> refresh()`
+  - `dispose()`: idempotent; cancels everything and calls `shutdownNow()` on both executors.
+  - The panel never creates a `RoomClient` or joins rooms.
+- **Package-private seams:**
+  - Transfers: `startUpload(Path)` and `startDownload(FileRecord, Path)` return futures that complete after the outcome is shown on the EDT.
+  - Readers: `listedFiles`, `statusText`, `titleText`, `emptyStateShown`, the button accessors, `table`, `transferSnapshot`, `cancelNewestTransfer`, `lastNetworkWorkRanOffEdt`, `lastUiUpdateRanOnEdt`, `awaitExecutorsTerminated`.
+  - Static `describe(FileTransferException)` and `humanSize`.
+- **Threading:**
+  - Listing runs on 1 daemon thread; transfers run on 2 daemon threads (`TRANSFER_THREADS`, Q02). Both pools let idle threads time out after 30 s.
+  - Every Swing change happens on the EDT. Progress is coalesced to at most one pending `invokeLater` per transfer.
+  - An `AtomicLong` generation plus a refresh sequence discard stale results.
+  - Each refresh has its own `TransferCancellation`, so a newer refresh, a room change, detach or dispose cancels listings still in flight. Without this, a stuck listing blocked the list thread and `dispose()`; that was found by the S12 tests.
+- **UX:**
+  - Table (Name, Size, Uploaded, short SHA-256); card states for table / empty / detached; buttons Refresh (R), Upload… (U), Download… (D).
+  - The `JFileChooser` for uploads is filtered to `.pdf`/`.txt`. The download save dialog re-asks if the name exists; it never overwrites.
+  - Each transfer row has a progress bar, a status line and Cancel (then Clear).
+  - The status line shows friendly messages, never stack traces. Successful uploads and uncertain-outcome warnings stay visible after the automatic refresh (R34).
+- **Measured Q02:** two parallel 5 MB uploads, maximum lateness of a 100 ms Swing timer = 0 ms (headless JVM, loopback).
+
 
 ### S13 — `StarterFrame` integration + room binding lifecycle
 1. **Objective:** the tab appears in the app and follows room changes.

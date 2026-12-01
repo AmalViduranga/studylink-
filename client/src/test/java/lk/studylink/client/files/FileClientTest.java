@@ -355,6 +355,37 @@ class FileClientTest {
         }
 
         @Test
+        void aWaitingListCanBeCancelledFromAnotherThread() throws Exception {
+            java.util.concurrent.CountDownLatch requestSeen = new java.util.concurrent.CountDownLatch(1);
+            ScriptedServer server = new ScriptedServer(c -> {
+                c.readRequest();
+                requestSeen.countDown();
+                c.expectClientClose(); // never answers, like a request stuck in a busy server's queue
+            });
+            TransferCancellation cancel = new TransferCancellation();
+            Thread canceller = new Thread(() -> {
+                try {
+                    requestSeen.await(10, TimeUnit.SECONDS);
+                    cancel.cancel();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            canceller.start();
+            long t0 = System.nanoTime();
+            FileTransferException e = assertThrows(FileTransferException.class, () -> client(server).list(BINDING, cancel));
+            assertEquals(FileTransferException.Kind.CANCELLED, e.kind());
+            assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0) < 2_500, "cancelled well before the read timeout");
+            canceller.join(5_000);
+
+            TransferCancellation early = new TransferCancellation();
+            early.cancel();
+            assertEquals(FileTransferException.Kind.CANCELLED,
+                    assertThrows(FileTransferException.class, () -> client(server).list(BINDING, early)).kind());
+            assertEquals(1, server.accepted.get(), "a pre-cancelled listing never connects");
+        }
+
+        @Test
         void repeatedListsCloseEveryConnection() throws Exception {
             ScriptedServer server = new ScriptedServer(c -> {
                 c.send(FileProtocol.buildListResponse(id(c.readRequest()), "revision", List.of()));
