@@ -2,6 +2,7 @@
 
 > **Read this file and [AGENTS.md](AGENTS.md) at the start of every request in this repository, before making any change.**
 > This session's user is **Member 3 (M3, Concurrent Room File Sharing)**. Default scope is the `files` feature.
+> **Before every Member 3 implementation task, read [M3_IMPLEMENTATION_PLAN.md](M3_IMPLEMENTATION_PLAN.md) and follow its "Instructions for Every Future Claude Session" (§2).** These include absolute Git restrictions (no commit/stage/branch/stash/reset; read-only Git only), staying within the requested stage, the blocker-resolution procedure, and the mandatory end-of-task report.
 
 ## A. Project overview
 
@@ -70,10 +71,10 @@ Key existing contracts that M3 consumes (verified 2026-12-01):
 4. Tests: headless, loopback **port 0**, `@TempDir` for any `data.dir`, `@Timeout` or `setSoTimeout` on everything. Include a normal path and a failure path. Never hard-code 4540x ports in new tests.
 5. Swing updates go on the EDT only. Network and file I/O never run on the EDT.
 6. Verify with `.\mvnw.cmd clean verify` from the repo root.
-   - Note: on Windows, `clean` fails if a running `studylink-*.jar` process locks `target/*.jar`, and `ChatServerIntegrationTest` (M5) binds the fixed port 45402. Stop any locally running StudyLink server or client before verifying, or use `.\mvnw.cmd test` for a quick check.
+   - Note: on Windows, `clean` fails if a running `studylink-*.jar` process locks `target/*.jar`, and `ChatServerIntegrationTest` (M5) binds the fixed port 45402. Stop any locally running StudyLink server or client before verifying, or use `.\mvnw.cmd test` for a quick check. Maven also needs free space on C: (`%TEMP%`, `~/.m2`).
 7. Never claim something works without running it. Report the modified files, the tests executed and their results, and any remaining issues after every task.
-8. Never commit, push or stage unless asked. Never commit `config/studylink.properties`, `local/`, `var/`, `*.p12`, `target/`.
-9. Keep section F below up to date whenever M3 status materially changes.
+8. **Git is read-only for Claude:** never commit, push, stage, branch, merge, rebase, reset, clean, stash or amend. The user does all Git operations; end each task with a suggested commit message. Never commit `config/studylink.properties`, `local/`, `var/`, `*.p12`, `target/`.
+9. Keep section F below and the stage tracker in `M3_IMPLEMENTATION_PLAN.md` up to date whenever M3 status materially changes.
 
 ## F. Project status (verified by audit on 2026-12-01, branch `feature/concurrent-file-transfers` @ `048f22b`)
 
@@ -88,15 +89,7 @@ Key existing contracts that M3 consumes (verified 2026-12-01):
 - **M3 files: nothing exists yet.** `server.files` and `client.files` contain only `.gitkeep`. There is no `FileProtocol`, no file models, no SHA-256 helper, and no Shared files tab. `ServerMain` does not bind 45403. `HELLO` already advertises `filesTcp = config.filesPort()`.
 - M4 notes: only `.gitkeep`. No TLS material in `local/`.
 
-**Blocked / needs coordination:** see the open decisions in the audit, especially the exact FILE_* JSON schemas (protocol.md §3.4 has no JSON examples) and the format of the `BUSY` reply when no request has been read yet.
+**Design decisions:** the previously open questions (FILE_* JSON schemas, binding inside `data`, `BUSY` with a `null` id, `f-<uuid>` file IDs, the 25-file limit enforced at commit, early abort on invalidation, storage layout/recovery, pool shutdown, `ServerMain` start order, Shared Files tab sync) are resolved in `M3_IMPLEMENTATION_PLAN.md` §4 (D1–D10). S01 freezes them into `protocol.md` §3.4 before any code is written.
 
-### M3 progress log
-| Stage | Status |
-|---|---|
-| S1 shared FileProtocol + models + SHA-256 helper + protocol.md examples | Not started |
-| S2 server file store (staging, atomic publish, recovery) | Not started |
-| S3 server FileTransferServer (pool, BUSY, LIST/PUT/GET) | Not started |
-| S4 ServerMain wiring + smoke test | Not started |
-| S5 client FileClient | Not started |
-| S6 Shared files tab + StarterFrame integration | Not started |
-| S7 Acceptance tests/evidence T07, T08, T10, T12 | Not started |
+### M3 progress
+The authoritative 14-stage tracker (S01–S14) lives in `M3_IMPLEMENTATION_PLAN.md` §0. As of 2026-12-01 (HEAD `8ac461d`), all stages are **Not started**.
