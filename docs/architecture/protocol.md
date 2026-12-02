@@ -2,7 +2,7 @@
 
 - **Baseline reference:** [StudyLink Project Report and SRS](../report/StudyLink_Project_Report_and_SRS.pdf) (Sections 3, 5, and 6.3–6.4)
 - **Protocol version:** `v = 1`
-- **Current implementation status:** Protocol constants (`lk.studylink.shared.protocol.ProtocolConstants`), the shared 4-byte length-prefixed UTF-8 JSON stream frame codec (`lk.studylink.shared.protocol.FrameCodec`, `FrameFormatException`, `NioFrameAccumulator`, `ChatProtocol`), the shared membership and chat models (`lk.studylink.shared.model.RoomBinding`, `SessionInfo`, `MembershipView`, `BindingInvalidationListener`, `ChatEvent`), the server's in-memory session and room membership registry (`lk.studylink.server.rooms.RoomSessionRegistry`, `DisplayNamePolicy`, `RoomRegistryErrorCode`, `RoomRegistryException`), the blocking TCP room-control server with 20-second inactive-session expiry (`lk.studylink.server.rooms.RoomControlServer`), the blocking TCP room-control client with automatic 5-second `PING` heartbeats (`lk.studylink.client.rooms.RoomClient`, `AdvertisedServicePorts`, `RoomClientException`), and **Member 5's Java NIO Live Room Chat** (`lk.studylink.server.chat.ChatServer`, `lk.studylink.client.chat.ChatClient`, `lk.studylink.client.ui.ChatPanel`) are **implemented, tested, and wired end-to-end into `ServerMain` and `DesktopMain`/`StarterFrame` (`M1 + M5`)**. The `M2`–`M4` socket listeners remain planned for their respective feature branches.
+- **Current implementation status:** Protocol constants (`lk.studylink.shared.protocol.ProtocolConstants`), the shared 4-byte length-prefixed UTF-8 JSON stream frame codec (`lk.studylink.shared.protocol.FrameCodec`, `FrameFormatException`, `NioFrameAccumulator`, `ChatProtocol`), the shared membership and chat models (`lk.studylink.shared.model.RoomBinding`, `SessionInfo`, `MembershipView`, `BindingInvalidationListener`, `ChatEvent`), the server's in-memory session and room membership registry (`lk.studylink.server.rooms.RoomSessionRegistry`, `DisplayNamePolicy`, `RoomRegistryErrorCode`, `RoomRegistryException`), the blocking TCP room-control server with 20-second inactive-session expiry (`lk.studylink.server.rooms.RoomControlServer`), the blocking TCP room-control client with automatic 5-second `PING` heartbeats (`lk.studylink.client.rooms.RoomClient`, `AdvertisedServicePorts`, `RoomClientException`), and **Member 5's Java NIO Live Room Chat** (`lk.studylink.server.chat.ChatServer`, `lk.studylink.client.chat.ChatClient`, `lk.studylink.client.ui.ChatPanel`) are **implemented, tested, and wired end-to-end into `ServerMain` and `DesktopMain`/`StarterFrame` (`M1 + M5`)**. **Member 3's file transfer service** (`lk.studylink.server.files.RoomFileStore`, `FileTransferServer`; `lk.studylink.client.files.FileClient`; `lk.studylink.client.ui.SharedFilesPanel`) implements §3.4 exactly and is wired into `ServerMain` and `StarterFrame` (M3 S01–S14). Status of the `M2` and `M4` listeners is maintained by their owners.
 
 ---
 
@@ -29,6 +29,12 @@ The server exposes three predefined study rooms (SRS Section 1 & Section 6.4):
 | `netprog` | `Network Programming` |
 | `revision` | `Exam Revision` |
 | `workshop` | `Project Workshop` |
+
+**Configured room IDs** (`rooms.catalog`) must be 1–64 ASCII letters, digits, `_` or `-`, starting with a letter or digit. They must not be Windows device names (`con`, `prn`, `aux`, `nul`, `com1`–`com9`, `lpt1`–`lpt9`), and they must be unique ignoring case.
+
+- `ConfigLoader` enforces this rule (since M3 S05), because the host file store uses room IDs as directory names. The rule is `RoomDefinition.isSafeId`.
+- The three default IDs satisfy it.
+- The `RoomDefinition` constructor does not enforce the rule, so clients still accept any room ID a server sends.
 
 Each student session holds **at most one active room** at a time. Joining or switching rooms issues a fresh monotonic `revision` and invalidates any previous `RoomBinding(sessionId, roomId, revision)`.
 
@@ -146,6 +152,8 @@ Standard error codes across features (SRS Sections 5 & 6.3–6.4):
 - `INVALID_FILE` — Disallowed extension (only `.pdf` and `.txt` allowed), path separator/traversal in basename,basename `> 100` UTF-8 bytes, empty file, truncated stream, or SHA-256 digest mismatch.
 - `ROOM_FILE_LIMIT` — Room already holds the maximum `25` completed files.
 - `BUSY` — File transfer worker pool (`4` active workers + `8` queued tasks) is full.
+- `FILE_NOT_FOUND` — (`M3`) `FILE_GET` names a `fileId` that is unknown, is not a well-formed server file ID, or belongs to a different room than the request's binding. All three cases return the identical response, so another room's files are never revealed. Do not retry; refresh the file list. See §3.4.
+- `STORAGE_ERROR` — (`M3`) The host failed to stage, publish or read file data, for example because the disk is full or an I/O or atomic-move error occurred. A failed upload is never published. The client may retry later. See §3.4.
 - `INBOX_FULL` — Host private-note inbox for the room has reached `100` notes.
 - `NOT_SUBSCRIBED` — `CHAT_SEND` was sent on a chat channel before completing `SUBSCRIBE`.
 - `BAD_REQUEST` — Missing/malformed fields, blank `"op"`, non-object `"data"`, or empty/NUL-containing chat message.
@@ -208,17 +216,280 @@ Implemented by `lk.studylink.server.discovery.DiscoveryServer`, `lk.studylink.se
 
 ### 3.4 File Transfer Stream Handshake (Port `45403` — M3 Files)
 
-Each file operation opens a dedicated TCP connection to port `45403` served by the bounded worker pool (`4` workers, queue capacity `8`):
-- **`FILE_LIST`:** Request carries `RoomBinding`; response returns committed file records (`fileId`, `name`, `size`, `sha256`) for that room.
-- **`FILE_PUT` (Upload):**
-  1. Client sends a length-prefixed JSON `FILE_PUT` request containing `RoomBinding`, display `name` (`<= 100` UTF-8 bytes, `.pdf` or `.txt`), `size` (`1..5,242,880` bytes), and expected `sha256` hex digest.
-  2. Server validates metadata and binding; if accepted, replies with a length-prefixed JSON `READY` frame (or an error such as `BUSY`, `TOO_LARGE`, `INVALID_FILE`, `STALE_BINDING`).
-  3. Client streams **raw file bytes** (exact announced `size` bytes, unframed) into a temporary staging bundle under `data.dir` (`var/room-files`).
-  4. Server verifies exact byte count and SHA-256 digest, re-verifies that the client's `RoomBinding` is still current under the membership guard, atomically publishes the bundle into the room catalogue on the same filesystem, and sends a final length-prefixed JSON response with the server-assigned `fileId`. On any failure or disconnect, temporary data is deleted.
-- **`FILE_GET` (Download):**
-  1. Client sends a length-prefixed JSON `FILE_GET` request with `RoomBinding` and `fileId`.
-  2. Server verifies the binding and replies with a length-prefixed JSON header carrying `size` and `sha256`, followed immediately by `size` raw bytes.
-  3. Client verifies byte count and SHA-256 digest before exposing the downloaded file to the user.
+**Contract status:** frozen for M3 implementation (stage S01, 2026-12-02). Source requirements: SRS §5.3, §6.1 (F08–F10), §6.3 and §6.4. In this section, **MUST**, **MUST NOT**, **SHOULD** and **MAY** are normative.
+
+#### 3.4.1 Connection model and framing
+
+- **One operation per connection.** The client opens a new TCP connection to `port.files` (default `45403`, advertised as `ports.filesTcp` in the `HELLO` response) for every `FILE_LIST`, `FILE_PUT` or `FILE_GET`. It sends exactly one request frame. The server closes the connection after the operation ends: after its final response frame, after the `FILE_GET` payload, or on any error. Clients MUST NOT send a second request on the same connection.
+- **JSON frames.** Every JSON message uses the §3.1 framing: a 4-byte unsigned big-endian length `L` (`1..16,384`), followed by `L` bytes of a UTF-8 JSON object. Both endpoints use `FrameCodec.writeFrame` and `FrameCodec.readFrame`. `readFrame` never reads past the end of a frame, so raw file bytes that follow a frame stay unread on the stream.
+- **Raw file bytes.** File content is sent as raw, unframed binary. It is never JSON, Base64, or chunked. Exactly `size` bytes are sent, where `size` is the value declared in the message just before. No length prefix or JSON frame appears inside a payload. There are exactly two byte-stream boundaries:
+  - **Upload (`FILE_PUT`):** the client sends raw bytes **only after** it has received and parsed a `READY` response. The first byte after that response frame is byte `0` of the file. After byte `size - 1`, the next item on the server→client direction is the final JSON response frame.
+  - **Download (`FILE_GET`):** the server sends raw bytes **immediately after** the `SENDING` response frame. The first byte after that frame is byte `0` of the file. After byte `size - 1`, the server closes the connection. No further frame follows.
+- **Worker pool.** Accepted connections are served by a `ThreadPoolExecutor` with `limits.fileWorkerThreads` workers (`4`) and a bounded queue of `limits.fileQueueCapacity` (`8`). A connection that is accepted while both are full receives `BUSY` (§3.4.2, §3.4.8).
+
+#### 3.4.2 Common envelopes
+
+**Request (client → server):**
+```json
+{"v":1,"id":"u1","op":"FILE_PUT","data":{ ... }}
+```
+
+| Field | JSON type | Rule |
+| :--- | :--- | :--- |
+| `v` | number | MUST be exactly `1`. Otherwise the reply is `UNSUPPORTED_VERSION`. |
+| `id` | string | MUST be non-blank. Clients SHOULD generate IDs without leading or trailing whitespace (for example `l1`, `u7`, `g3`), so the echoed `id` is byte-identical. |
+| `op` | string | One of `FILE_LIST`, `FILE_PUT`, `FILE_GET`. A blank or non-string `op` gives `BAD_REQUEST`. Any other value gives `UNSUPPORTED_OP`. |
+| `data` | object | Required. A missing, `null` or non-object `data` gives `BAD_REQUEST`. |
+
+**Success response (server → client):**
+```json
+{"v":1,"id":"u1","ok":true,"data":{ ... }}
+```
+
+**Error response (server → client):**
+```json
+{"v":1,"id":"u1","ok":false,"error":{"code":"STALE_BINDING","message":"Room binding is no longer current"}}
+```
+- `error.code` is one of the stable codes in §3.4.8. Clients MUST branch on `code` only. `error.message` is human-readable text whose wording may change.
+
+**Request ID rules:**
+- Every response echoes the request's `id`.
+- If the first frame cannot be read (truncated frame, bad length, invalid UTF-8 or JSON, non-object root) or has no non-blank string `id`, the server **closes the connection without a response**. This follows the existing `RoomControlServer` (§3.2) and `ChatServer` behaviour.
+- **Only exception, `BUSY`:** when the pool rejects a connection, the server may be unable to read the request in time. In that case it replies with `"id":null`:
+  ```json
+  {"v":1,"id":null,"ok":false,"error":{"code":"BUSY","message":"File transfer service is busy (4 active, 8 queued); retry shortly"}}
+  ```
+  If the server did read the request, it echoes the `id` instead. Clients MUST accept a `BUSY` response whose `id` is either their own request ID or `null`. `FrameCodec` preserves the explicit JSON `null`.
+
+**Check order.** The server checks the envelope in this order and stops at the first failure:
+1. Readable frame with a valid `id`. If this fails, the server closes without a response.
+2. `v` → `UNSUPPORTED_VERSION`.
+3. `op` is a non-blank string → `BAD_REQUEST`.
+4. `data` is an object → `BAD_REQUEST`.
+5. Known `op` → `UNSUPPORTED_OP`.
+
+This is the same order `ChatServer` uses.
+
+**Forward compatibility.** Clients MUST ignore unknown fields in any response `data` object and in file records. Servers MUST ignore unknown request fields, but no extra field can override the binding (§3.4.3).
+
+**Telling success from failure.** A client reads exactly one frame and checks `ok`:
+- `ok:false`: the operation failed. No raw bytes follow, and the server closes the connection.
+- `ok:true`: the client reads `data`. For `FILE_PUT` and `FILE_GET` it MUST then check `data.status` (`READY`, `COMMITTED` or `SENDING`). An unexpected status is a protocol error, and the client closes the connection.
+
+#### 3.4.3 Room binding inside `data`
+
+Every file request carries the student's current `RoomBinding` as three fields directly inside `data`. This is the same layout as the M5 `SUBSCRIBE` request (`ChatProtocol.buildSubscribeRequest`).
+
+| Field | JSON type | Rule |
+| :--- | :--- | :--- |
+| `sessionId` | string | Non-blank. The value from `HELLO` / `JOIN`. |
+| `roomId` | string | Non-blank. The value from `JOIN`. |
+| `revision` | number | An integral value `>= 1` from `JOIN`. Non-integral, non-numeric or `< 1` values are malformed. |
+
+- **Malformed binding → `BAD_REQUEST`.** This covers a missing field, a wrong JSON type, a blank string, a non-integral `revision`, or `revision < 1`.
+- **Valid but stale binding → `STALE_BINDING`.** The server builds `RoomBinding(sessionId, roomId, revision)`, which trims surrounding whitespace, and checks `MembershipView.isCurrent(binding)`. The check fails when the session has closed or expired, when the student has left, switched or re-joined (any newer revision), or when the server has restarted (all earlier sessions are gone). Clients SHOULD send the values exactly as `JOIN` returned them.
+- **The binding alone decides the room.** The target room is always `data.roomId` from the binding. Requests contain no other room identifier. A client MUST NOT send a room that differs from its current binding, and the server never reads a room from any other field.
+- `STALE_BINDING` is final for that binding. The client MUST obtain a current binding (re-join) before it retries.
+
+Example error:
+```json
+{"v":1,"id":"l1","ok":false,"error":{"code":"BAD_REQUEST","message":"Binding requires non-blank sessionId, roomId, and integral revision >= 1"}}
+```
+
+#### 3.4.4 File record and validation rules
+
+Responses describe a committed file with this **file record**. Digest and ID values in all §3.4 examples are illustrative and do not correspond to the example sizes:
+```json
+{"fileId":"f-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","name":"revision.pdf","size":48213,"sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","uploadedAtEpochMs":1764590000000}
+```
+
+| Field | JSON type | Rule |
+| :--- | :--- | :--- |
+| `fileId` | string | A server-generated ID: `"f-"` followed by a lowercase random UUID. Strict pattern: `^f-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`. It is unique per committed upload, so uploads with the same `name` get different `fileId`s. |
+| `name` | string | The display file name, exactly as submitted in `FILE_PUT`. The server preserves it and never trims or rewrites it. |
+| `size` | number | An integral byte count, `1..limits.maxFileSizeBytes`. |
+| `sha256` | string | The SHA-256 of the content: exactly 64 **lowercase** hexadecimal characters. |
+| `uploadedAtEpochMs` | number | An integral server wall-clock time (ms since the Unix epoch) of publication. It is an additive field used for ordering. |
+
+The room is implied by the binding and is not repeated in each record.
+
+**Display name rules (`FILE_PUT.name`).** A name that violates any of these rules gives `INVALID_FILE`. A missing or non-string `name` gives `BAD_REQUEST`.
+1. It is not blank, and its UTF-8 encoding is at most **100 bytes**.
+2. It ends with `.pdf` or `.txt`, compared case-insensitively (`Notes.PDF` is accepted). At least one character precedes the extension, so `.pdf` alone is rejected.
+3. It contains no `/`, no `\`, no NUL (`U+0000`), and no ISO control characters (`U+0000`–`U+001F`, `U+007F`–`U+009F`).
+4. It is not `.` or `..` and contains no path components. It is a single basename.
+5. It is well-formed Unicode (no unpaired surrogate code units).
+
+The name is display metadata only. The server never uses it to build a path; storage paths come only from server-generated IDs. Clients that propose `name` as a local save name MUST sanitize it for the local filesystem.
+
+**Size rules (`FILE_PUT.size`).**
+- It is an integral JSON number. A missing, non-numeric or non-integral `size` gives `BAD_REQUEST`.
+- `size <= 0` gives `INVALID_FILE` (empty file).
+- `size > limits.maxFileSizeBytes` gives `TOO_LARGE`. The SRS value and shipped default is `5,242,880` bytes (5 MiB): exactly `5,242,880` is accepted and `5,242,881` is rejected.
+
+**Digest rules.**
+- In requests, `sha256` is exactly 64 hexadecimal characters; either case is accepted.
+- A missing, non-string, wrong-length or non-hex value gives `BAD_REQUEST`.
+- The server compares and stores the digest in lowercase, and always returns lowercase.
+
+**`fileId` rules (`FILE_GET.fileId`).**
+- A missing or non-string value gives `BAD_REQUEST`.
+- A string that does not match the strict pattern gives `FILE_NOT_FOUND`: it is treated as an unknown ID.
+
+**Room limit.** A room holds at most `limits.maxFilesPerRoom` (`25`) completed files. There is no delete operation in protocol v1.
+
+#### 3.4.5 `FILE_LIST`
+
+**Request:**
+```json
+{"v":1,"id":"l1","op":"FILE_LIST","data":{"sessionId":"s-demo","roomId":"revision","revision":3}}
+```
+
+**Success response.** It contains only **completed (committed)** files of the binding's room, sorted by ascending `uploadedAtEpochMs` and then by `fileId`:
+```json
+{"v":1,"id":"l1","ok":true,"data":{"roomId":"revision","files":[{"fileId":"f-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","name":"revision.pdf","size":48213,"sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","uploadedAtEpochMs":1764590000000},{"fileId":"f-0c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f","name":"revision.pdf","size":1024,"sha256":"2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae","uploadedAtEpochMs":1764590060000}]}}
+```
+
+**Empty room:**
+```json
+{"v":1,"id":"l1","ok":true,"data":{"roomId":"revision","files":[]}}
+```
+
+- `data.roomId` echoes the binding's room. `data.files` is always an array, never absent or `null`. Uploads that are staging or failed never appear.
+- Errors: `BAD_REQUEST`, `UNSUPPORTED_VERSION`, `UNSUPPORTED_OP`, `STALE_BINDING`, `BUSY`.
+- After sending the response, the server closes the connection.
+
+#### 3.4.6 `FILE_PUT` (upload)
+
+**Exchange:**
+```text
+Client                                              Server
+  | -- frame: FILE_PUT {binding, name, size, sha256} -> |  1. validate envelope, binding syntax, name, size, digest,
+  |                                                      |     binding currency, room limit
+  | <- frame: ok:true  data.status="READY"  ----------- |  2. (or ok:false error frame, then close)
+  | -- exactly `size` RAW BYTES ---------------------- > |  3. streamed to private staging; SHA-256 computed while streaming
+  |                                                      |  4. verify byte count and digest
+  |                                                      |  5. re-check binding under the membership guard; atomically publish
+  | <- frame: ok:true  data.status="COMMITTED" + file - |  6. (or ok:false error frame); then close
+```
+
+**1. Metadata request:**
+```json
+{"v":1,"id":"u1","op":"FILE_PUT","data":{"sessionId":"s-demo","roomId":"revision","revision":3,"name":"revision.pdf","size":48213,"sha256":"9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B2B0B822CD15D6C15B0F00A08"}}
+```
+
+**2. Pre-transfer checks.** These run in order, and the first failure is returned as an error frame **instead of** `READY`, after which the server closes the connection:
+1. Envelope checks (§3.4.2).
+2. Field syntax: binding (§3.4.3), `name` and `size` types, digest format → `BAD_REQUEST`.
+3. Name rules → `INVALID_FILE`.
+4. Size rules → `INVALID_FILE` (empty) or `TOO_LARGE`.
+5. `MembershipView.isCurrent(binding)` → `STALE_BINDING`.
+6. The room already holds `limits.maxFilesPerRoom` completed files → `ROOM_FILE_LIMIT`.
+
+If all checks pass, the server replies:
+```json
+{"v":1,"id":"u1","ok":true,"data":{"status":"READY"}}
+```
+
+The client MUST NOT send any file byte before it has received `READY`. A rejected upload therefore never transfers file data.
+
+**3. Raw payload.** The client then sends exactly `size` raw bytes and waits for the final frame. It MAY call `shutdownOutput()` after the last byte. It MUST NOT send anything beyond `size` bytes: extra bytes are a protocol violation, and the server never reads them. The server writes the bytes to private staging storage on the host and never keeps the whole file in memory.
+
+**4–6. Commit.**
+- After exactly `size` bytes have arrived, the server verifies the byte count and the SHA-256 digest.
+- It then re-checks the binding **under the same membership-change guard** used by `JOIN`/`LEAVE`/close (`MembershipView.executeIfCurrent`).
+- It re-checks the room limit and atomically publishes the complete file. Only then does it reply:
+```json
+{"v":1,"id":"u1","ok":true,"data":{"status":"COMMITTED","file":{"fileId":"f-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","name":"revision.pdf","size":48213,"sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","uploadedAtEpochMs":1764590000000}}}
+```
+
+A `COMMITTED` response guarantees that the file is published and will appear in `FILE_LIST` for that room, including after a server restart.
+
+**Outcomes after `READY`.** In every failure case nothing is published, the staged data is deleted, and the existing catalogue stays unchanged and usable:
+
+| Situation | Server behaviour | Client sees |
+| :--- | :--- | :--- |
+| Connection closes before all `size` bytes arrive | Discard staging. Best-effort `INVALID_FILE` (`"Upload truncated after N of M bytes"`); the peer is usually gone. | Write failure or EOF. **Uncertain outcome:** see below. |
+| No payload byte received for the server's inactivity timeout (stalled transfer) | Best-effort `INVALID_FILE` with a message such as `"Upload truncated or stalled after N of M bytes"`, then close. | `INVALID_FILE` |
+| All bytes received but SHA-256 differs from the declared digest | `INVALID_FILE` (`"SHA-256 mismatch"`) | `INVALID_FILE` |
+| Binding no longer current at the commit re-check | `STALE_BINDING` | `STALE_BINDING` |
+| Room filled by concurrent uploads while streaming | `ROOM_FILE_LIMIT` | `ROOM_FILE_LIMIT` |
+| Disk full, I/O error, or failed atomic publication while staging or committing | `STORAGE_ERROR`. It may be sent before the client has finished sending, then the server closes. | `STORAGE_ERROR`, or a write failure followed by that frame |
+| Binding invalidated by a room switch, leave or session close **during** streaming | The server MAY abort at once by closing the connection without a final frame (cancelling old transfers, SRS §6.4). | EOF or reset. **Uncertain outcome.** |
+| Server shutdown during the transfer | Connection closed. Staged data is discarded now or at the next startup. | EOF or reset. **Uncertain outcome.** |
+
+**Client handling rules:**
+- If a write fails, the client SHOULD still try to read one final frame with a short timeout, because the server may have sent an error.
+- If no final frame arrives after `READY`, the outcome is **uncertain**. A `COMMITTED` reply can be lost after a successful commit. The client MUST report the transfer as interrupted and MUST refresh `FILE_LIST` before retrying (SRS §6.4). It MUST NOT treat the upload as successful.
+
+#### 3.4.7 `FILE_GET` (download)
+
+**Request:**
+```json
+{"v":1,"id":"g1","op":"FILE_GET","data":{"sessionId":"s-demo","roomId":"revision","revision":3,"fileId":"f-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f"}}
+```
+
+**Server checks** run in order and stop at the first failure:
+1. Envelope checks.
+2. Binding syntax and `fileId` type → `BAD_REQUEST`.
+3. Binding currency → `STALE_BINDING`.
+4. The file exists **in the binding's room** → `FILE_NOT_FOUND`. An unknown ID, a pattern-mismatched ID and an ID that belongs to **another room** all get the identical `FILE_NOT_FOUND` response, so the existence of another room's file is never revealed:
+   ```json
+   {"v":1,"id":"g1","ok":false,"error":{"code":"FILE_NOT_FOUND","message":"No such file in this room"}}
+   ```
+5. The committed content can be opened for reading → `STORAGE_ERROR`.
+
+**Success header, followed by the payload:**
+```json
+{"v":1,"id":"g1","ok":true,"data":{"status":"SENDING","file":{"fileId":"f-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","name":"revision.pdf","size":48213,"sha256":"9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08","uploadedAtEpochMs":1764590000000}}}
+```
+
+Immediately after this frame the server sends exactly `file.size` raw bytes and then closes the connection. Once `SENDING` has been sent, the server cannot send an error frame. If it fails part-way, or aborts because the binding was invalidated, it closes the connection early.
+
+**Client verification (SRS F08, Q04):**
+- The client writes the incoming bytes to a temporary file, not the final target.
+- It reads exactly `file.size` bytes. EOF before that is a failed download.
+- It computes the SHA-256 while reading and compares it with `file.sha256`.
+- Only if both the byte count and the digest match may it move the temporary file into place and report success.
+- On any mismatch, EOF, timeout or cancellation, it deletes the temporary file and reports failure.
+
+Errors: `BAD_REQUEST`, `UNSUPPORTED_VERSION`, `UNSUPPORTED_OP`, `STALE_BINDING`, `FILE_NOT_FOUND`, `STORAGE_ERROR`, `BUSY`.
+
+#### 3.4.8 Error codes used on port `45403`
+
+| Code | Returned when | Client may retry? |
+| :--- | :--- | :--- |
+| `BAD_REQUEST` | Malformed request: blank `op`, missing or non-object `data`, malformed binding, missing or wrong-typed `name`/`size`/`sha256`/`fileId`, or a digest that is not 64 hex characters. | No. This is a client bug. |
+| `UNSUPPORTED_VERSION` | `v` is missing or not exactly `1`. | No. |
+| `UNSUPPORTED_OP` | `op` is not `FILE_LIST`, `FILE_PUT` or `FILE_GET`. | No. |
+| `STALE_BINDING` | The binding is not current, either before the transfer or at the upload commit re-check. | Only after obtaining a current binding (re-join). |
+| `TOO_LARGE` | Declared `size` > `limits.maxFileSizeBytes` (5 MiB). Returned before `READY`. | No, not with the same file. |
+| `INVALID_FILE` | Invalid display name or extension, an empty file (`size <= 0`), a truncated or stalled payload, or a SHA-256 mismatch. | Name and empty-file errors: no. Truncated, stalled or mismatched payloads: yes, after refreshing `FILE_LIST`. |
+| `ROOM_FILE_LIMIT` | The room already has `limits.maxFilesPerRoom` (25) completed files, either before `READY` or at commit. | No. There is no delete operation in v1. |
+| `BUSY` | The worker pool (4 active + 8 queued) is full. `id` is the echoed request ID or `null`. No file byte has been accepted. | Yes, after a short back-off, on a new connection. |
+| `FILE_NOT_FOUND` | **New (M3).** `FILE_GET` names an unknown or malformed `fileId`, or one from another room. All three cases return the same response. | No. Refresh `FILE_LIST`. |
+| `STORAGE_ERROR` | **New (M3).** A host disk or I/O failure while staging, publishing or reading. An upload that fails this way is never published. | Yes, later. The host operator should check disk space. |
+
+A connection that closes **without** any response frame (an unreadable request, no valid `id`, an extreme overload, an abort on binding invalidation, or a server shutdown) is reported by the client as *interrupted / server unavailable*. For an upload after `READY`, the client follows the uncertain-outcome rule in §3.4.6.
+
+#### 3.4.9 Timeouts
+
+- **Server inactivity timeout.** The server applies a per-read inactivity timeout (`SO_TIMEOUT`; implementation default `15 s`, not configurable in v1) while it waits for the request frame and while it receives upload bytes. If it expires before a complete request frame has arrived, the server closes the connection without a response (there is no `id` to echo). If it expires during an upload payload, the upload is discarded with a best-effort `INVALID_FILE` (stalled). This is an inactivity limit, not a limit on the total transfer time. A slow but progressing transfer is allowed.
+- **Stalled downloads.** The server MAY close a download whose peer stops reading for longer than the same inactivity period. This frees the worker.
+- **Client timeouts** (recommended values; not part of the wire contract):
+  - Connect timeout: about `3 s`, matching `RoomClient`.
+  - Waiting for the **first** response frame: generous, at least `60 s`, because a connection can wait in the pool queue before a worker reads it.
+  - Per-read inactivity during payload transfer and while waiting for `COMMITTED`: at least `30 s`.
+  - On a client timeout the transfer has failed. For an upload after `READY`, apply the uncertain-outcome rule.
+
+#### 3.4.10 Server storage (not part of the wire contract)
+
+- The on-disk layout under `data.dir` (staging area, committed per-room bundles, metadata files) is a server implementation detail owned by M3. Clients never see host paths.
+- **Guarantees visible to clients:**
+  - Only verified, atomically published files are listed.
+  - Published files survive a server restart (F14).
+  - Incomplete uploads are discarded at startup.
+  - Storage paths are derived only from server-generated IDs and configured room IDs.
 
 ### 3.5 Private Notes over TLS 1.3 (Port `45404` — M4 Notes)
 

@@ -38,16 +38,16 @@ During a classroom tutorial or revision session, students often split their atte
 
 ## 2. Current Capabilities vs. Planned Features
 
-> **Honest Implementation Status:** `M1` TCP room control (`FrameCodec`, `RoomSessionRegistry`, `RoomControlServer`, `RoomClient`, `RoomLifecyclePanel`) and `M5` Java NIO live room chat (`NioFrameAccumulator`, `ChatProtocol`, `ChatServer`, `ChatClient`, `ChatPanel`) are implemented, tested, and wired end-to-end into `ServerMain` and `DesktopMain` / `StarterFrame` (`T02` & `T04`). The `M2`–`M4` network services remain planned for their respective feature branches.
+> **Honest Implementation Status:** `M1` TCP room control (`FrameCodec`, `RoomSessionRegistry`, `RoomControlServer`, `RoomClient`, `RoomLifecyclePanel`) and `M5` Java NIO live room chat (`NioFrameAccumulator`, `ChatProtocol`, `ChatServer`, `ChatClient`, `ChatPanel`) are implemented, tested, and wired end-to-end into `ServerMain` and `DesktopMain` / `StarterFrame` (`T02` & `T04`). `M3` concurrent room file sharing (`RoomFileStore`, `FileTransferServer`, `FileClient`, `SharedFilesPanel`) is implemented, tested, and wired end-to-end as the **Shared Files** tab (see [Section 7.1](#71-using-shared-files-m3) and [M3 evidence](docs/testing/T07-T08-T10-T12-file-sharing.md)). Rows for `M2` and `M4` are maintained by their owners.
 
 | Capability / Component | Current Status (Today's Build) | Final LAN Demo Target (Release Baseline) |
 | :--- | :--- | :--- |
 | **Maven Reactor & Wrapper (`shared`, `server`, `client`)** | **Implemented & Verified** — Builds on JDK 21 with Maven Wrapper `3.9.11`; produces shaded `studylink-server.jar` and `studylink-client.jar`. | Same build contract (`./mvnw clean verify`). |
 | **Shared Config Loader & CLI Diagnostics (`--help`, `--check-config`)** | **Implemented & Verified** — Validates required properties, port ranges (`1..65535`), distinct service ports, limits, and pre-TLS paths headlessly; prints non-secret JSON summary with Gson. | Used by both applications at startup and in CI. |
-| **Host Server Launch (`ServerMain`)** | **Implemented & Verified (`M1 + M5`)** — Loads config, initializes the shared `RoomSessionRegistry`, binds and starts both the blocking TCP `RoomControlServer` (`server.host:port.rooms`, default `127.0.0.1:45401`) and the non-blocking Java NIO `ChatServer` (`server.host:port.chat`, default `127.0.0.1:45402`), reports both listening endpoints, rolls back cleanly on partial bind failure (exit code `1`), and releases both ports on shutdown. | Binds and runs all 5 live services concurrently in one host process. |
-| **Desktop Client Launch (`DesktopMain` + `StarterFrame` + `RoomLifecyclePanel` + `ChatPanel`)** | **Implemented & Verified (`M1 + M5`)** — Applies FlatLaf Light `3.6.1` on the Swing EDT and opens the unified room-control and live room-chat workspace (`RoomLifecyclePanel` + `ChatPanel` inside `StarterFrame`), automatically subscribing `ChatPanel` to the active control host and `HELLO`-advertised `chatNioTcp` port on room join/switch and cleaning up on leave, disconnect, or window close. | Full UDP discovery panel (`M2`), room switcher (`M1`), live chat tab (`M5`), shared files tab (`M3`), and private note dialog (`M4`). |
-| **Unit & Loopback Socket Integration Tests** | **Implemented & Verified** — Headless JUnit Jupiter suite covering config validation, CLI modes, `ServerMain` dual-listener launcher lifecycle & partial-startup rollback, `FrameCodec`, `RoomSessionRegistry`, `RoomControlServer`, `RoomClient` (including 5 s ping / 20 s inactivity expiry), `RoomLifecyclePanel` + `ChatPanel` Swing EDT integration, and `M5` NIO chat (`NioFrameAccumulator`, `ChatServer`, `ChatClient`, `ChatPanel`). | Extended with `M2`–`M4` unit/integration tests and SRS acceptance tests `T01`–`T12` ([docs/testing/test-plan.md](docs/testing/test-plan.md)). |
-| **M1–M5 Network Features (`rooms`, `discovery`, `files`, `notes`, `chat`)** | **In Progress (`M1` & `M5` Integrated)** — `M1` room control and `M5` Java NIO live room chat run end-to-end from `ServerMain` and `DesktopMain` (`T02` & `T04` verified); `M2` (`discovery`), `M3` (`files`), and `M4` (`notes`) remain planned for their feature owners. | Fully integrated across two or more classroom laptops on IPv4 LAN. |
+| **Host Server Launch (`ServerMain`)** | **Implemented & Verified (`M1 + M5`)** — Loads config, initializes the shared `RoomSessionRegistry`, binds and starts both the blocking TCP `RoomControlServer` (`server.host:port.rooms`, default `127.0.0.1:45401`) and the non-blocking Java NIO `ChatServer` (`server.host:port.chat`, default `127.0.0.1:45402`), reports both listening endpoints, rolls back cleanly on partial bind failure (exit code `1`), and releases both ports on shutdown. **`M3`:** after rooms and chat are bound it recovers the file store (`data.dir`) and starts the TCP file-transfer service (`server.host:port.files`, default `127.0.0.1:45403`) before discovery; storage or files-port failures roll everything back with exit code `1`. | Binds and runs all 5 live services concurrently in one host process. |
+| **Desktop Client Launch (`DesktopMain` + `StarterFrame` + `RoomLifecyclePanel` + `ChatPanel`)** | **Implemented & Verified (`M1 + M5`)** — Applies FlatLaf Light `3.6.1` on the Swing EDT and opens the unified room-control and live room-chat workspace (`RoomLifecyclePanel` + `ChatPanel` inside `StarterFrame`), automatically subscribing `ChatPanel` to the active control host and `HELLO`-advertised `chatNioTcp` port on room join/switch and cleaning up on leave, disconnect, or window close. **`M3`:** a **Shared Files** tab (`SharedFilesPanel`) follows the joined room (attach on join/switch, detach on leave/disconnect/lost session) and is disposed with the window. | Full UDP discovery panel (`M2`), room switcher (`M1`), live chat tab (`M5`), shared files tab (`M3`), and private note dialog (`M4`). |
+| **Unit & Loopback Socket Integration Tests** | **Implemented & Verified** — Headless JUnit Jupiter suite covering config validation, CLI modes, `ServerMain` dual-listener launcher lifecycle & partial-startup rollback, `FrameCodec`, `RoomSessionRegistry`, `RoomControlServer`, `RoomClient` (including 5 s ping / 20 s inactivity expiry), `RoomLifecyclePanel` + `ChatPanel` Swing EDT integration, and `M5` NIO chat (`NioFrameAccumulator`, `ChatServer`, `ChatClient`, `ChatPanel`). **`M3`:** file protocol, store and recovery, server (pool, `BUSY`, upload, download, cancellation, watchdog), client, Swing panel and end-to-end acceptance (`FileSharingAcceptanceTest`). | Extended with `M2`–`M4` unit/integration tests and SRS acceptance tests `T01`–`T12` ([docs/testing/test-plan.md](docs/testing/test-plan.md)). |
+| **M1–M5 Network Features (`rooms`, `discovery`, `files`, `notes`, `chat`)** | **In Progress (`M1` & `M5` Integrated)** — `M1` room control and `M5` Java NIO live room chat run end-to-end from `ServerMain` and `DesktopMain` (`T02` & `T04` verified); `M3` (`files`) runs end-to-end as the Shared Files tab (`T07`/`T08`/`T10`/`T12` M3 parts verified); `M2` (`discovery`) and `M4` (`notes`) status is maintained by their feature owners. | Fully integrated across two or more classroom laptops on IPv4 LAN. |
 
 ---
 
@@ -236,6 +236,59 @@ java -jar client/target/studylink-client.jar --config config/studylink.propertie
 - **Today's Normal Server Launch (`ServerMain`):** Validates configuration, initializes the shared `RoomSessionRegistry`, binds and starts both `RoomControlServer` (`server.host:port.rooms`, default `127.0.0.1:45401`) and `ChatServer` (`server.host:port.chat`, default `127.0.0.1:45402`), prints `[studylink-server] TCP room-control service listening on 127.0.0.1:45401` and `[studylink-server] NIO live room-chat service listening on 127.0.0.1:45402`, and stays running until stopped with `Ctrl+C` (or `Stop-Process -Id <PID>` / `kill -TERM <PID>`). If either configured port is occupied, it rolls back any already-bound listener, prints a descriptive bind error to `stderr`, and exits with code `1`.
 - **Today's Normal Client Launch (`DesktopMain`):** Initializes FlatLaf Light `3.6.1` on the Swing Event Dispatch Thread and opens the `StudyLink Desktop Client` window (`StarterFrame`) with the unified `RoomLifecyclePanel` + `ChatPanel` workspace tab (`Room Session & Live Chat (M1 + M5)`) alongside the configuration and endpoint overview tab.
 - **Final Classroom Release Launch:** Once `M1`–`M5` merge their feature branches, `studylink-server.jar` remains running with all five listeners active (`45400`–`45404`) and the local host inbox console ready, while `studylink-client.jar` opens the interactive connection screen and room workspace.
+
+### 7.1 Using Shared Files (M3)
+
+**What it does.** Students in the same room share `.pdf` and `.txt` files. Everyone in that room can list and download them. Files never cross rooms, every download is checked against its SHA-256 before it is saved, and completed files survive a server restart.
+
+**How it works.**
+- **Server:** the host's `FileTransferServer` listens on `port.files` (default TCP `45403`). Each list, upload or download is its own TCP connection with the length-prefixed JSON frames from [protocol.md §3.4](docs/architecture/protocol.md); file bytes travel raw after `READY` / `SENDING`.
+  - 4 worker threads and 8 queued connections; anything beyond that is answered with `BUSY`.
+  - Every request carries the student's `RoomBinding`, and the server rejects stale bindings.
+- **Client:** the **Shared Files** tab (`SharedFilesPanel`) uses `FileClient`. It reaches the server at the host of your room connection and the `filesTcp` port advertised in `HELLO`.
+
+**Run it.**
+1. Start the server normally. The file service starts with it, and the banner shows `M3  files … LISTENING on 127.0.0.1:45403` and a `File store recovery: …` line:
+   ```powershell
+   java -jar server/target/studylink-server.jar --config config/studylink.properties
+   ```
+2. Start two clients (two windows, same command):
+   ```powershell
+   java -jar client/target/studylink-client.jar --config config/studylink.properties
+   ```
+3. In each client, connect with a different display name and join the **same** room. Open the **Shared Files** tab: before joining it says "Join a room to see and share its files."
+
+**Use it.**
+- **Upload…** (Alt+U): choose a `.pdf` or `.txt`. A transfer row shows progress, and the list refreshes when the upload is committed.
+- **Refresh** (Alt+R): reloads the room's list (name, size, upload time, short SHA-256).
+- **Download…** (Alt+D): saves the selected file. Bytes go to a temporary `.part` file next to the destination and are published only after the size and SHA-256 match. **An existing file is never overwritten**; the dialog asks for another name.
+- **Check integrity yourself:** `Get-FileHash <original> -Algorithm SHA256` and `Get-FileHash <downloaded copy> -Algorithm SHA256` must be equal.
+
+**Rules and limits** (enforced by both the client and the server):
+- `.pdf` / `.txt` only (case-insensitive), with a name of at most 100 UTF-8 bytes and no `/`, `\` or control characters.
+- `1 .. 5,242,880` bytes (`limits.maxFileSizeBytes`).
+- At most 25 committed files per room (`limits.maxFilesPerRoom`); there is no delete operation.
+- Equal display names are allowed and get distinct file IDs.
+
+**Room changes and cancellation.**
+- Switching rooms, leaving or disconnecting cancels that room's running transfers. The tab shows "Cancelled: the room changed" or "…you left the room", and nothing is published in either room.
+- Each transfer row has its own **Cancel** button.
+- If the connection drops after a whole upload was sent, the tab says the upload "may or may not have been saved" and refreshes the list. It **never retries automatically**; check the list before uploading again.
+
+**Storage and restart.**
+- Committed files live under `data.dir` (default `var/room-files`, relative to the server's working directory) as `rooms/<roomId>/<fileId>/content.bin` + `bundle.json`.
+- On startup the server clears `staging/` (incomplete uploads) and rebuilds the catalogue from valid bundles; invalid bundles are removed and logged.
+- Configured room IDs must be safe directory names ([protocol.md §2](docs/architecture/protocol.md)).
+- Keep `data.dir` out of OneDrive-synced folders: cloud placeholder files are not regular files and would be treated as invalid bundles.
+
+**Errors you may see:** busy service (try again shortly), "You are no longer in this room", room file limit reached, file no longer available (refresh), storage error on the host, and connection problems. Messages never contain stack traces.
+
+**Tests.** The M3 parts of `T07`, `T08`, `T10` and `T12` are automated ([evidence](docs/testing/T07-T08-T10-T12-file-sharing.md)):
+```powershell
+.\mvnw.cmd -o -pl client -am test "-Dtest=FileSharingAcceptanceTest*,FileClient*,SharedFiles*" -Dsurefire.failIfNoSpecifiedTests=false
+.\mvnw.cmd -o -pl server -am test "-Dtest=RoomFileStore*,FileTransferServer*,ServerStarterAndSocketSmokeTest*" -Dsurefire.failIfNoSpecifiedTests=false
+.\mvnw.cmd -o verify   # full reactor; stop any running StudyLink server first (ChatServerIntegrationTest binds port 45402)
+```
 
 ---
 

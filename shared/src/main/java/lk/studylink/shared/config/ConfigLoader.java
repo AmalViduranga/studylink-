@@ -12,6 +12,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
@@ -327,8 +328,17 @@ public final class ConfigLoader {
                         "Invalid rooms.catalog entry '" + trimmed + "' in " + src
                                 + " (roomId and display name must be non-empty)");
             }
-            if (!seenIds.add(id)) {
-                throw new ConfigException("Duplicate room id '" + id + "' in rooms.catalog in " + src);
+            if (!RoomDefinition.isSafeId(id)) {
+                throw new ConfigException(
+                        "Invalid room id '" + id + "' in rooms.catalog in " + src
+                                + " (use 1-" + RoomDefinition.MAX_ID_LENGTH
+                                + " ASCII letters, digits, '_' or '-', starting with a letter or digit;"
+                                + " Windows device names such as 'con' or 'nul' are not allowed)");
+            }
+            // Room IDs become directory names on the host; NTFS treats names that differ only in case as equal.
+            if (!seenIds.add(id.toLowerCase(Locale.ROOT))) {
+                throw new ConfigException("Duplicate room id '" + id + "' in rooms.catalog in " + src
+                        + " (room ids must be unique ignoring case)");
             }
             result.add(new RoomDefinition(id, name));
         }
