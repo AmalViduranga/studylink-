@@ -12,6 +12,7 @@ import lk.studylink.server.chat.ChatServer;
 import lk.studylink.server.discovery.DiscoveryServer;
 import lk.studylink.server.files.FileTransferServer;
 import lk.studylink.server.files.RoomFileStore;
+import lk.studylink.server.notes.PrivateNoteService;
 import lk.studylink.server.rooms.RoomControlServer;
 import lk.studylink.server.rooms.RoomSessionRegistry;
 import lk.studylink.shared.config.CliOptions;
@@ -32,11 +33,14 @@ import lk.studylink.shared.model.FeatureServiceSpec;
  *   <li>Member 3's {@link RoomFileStore}, whose startup recovery runs only after the TCP ports above
  *       are bound (so a duplicate launch never touches a running server's data), and its
  *       {@link FileTransferServer} ({@code server.host:port.files});</li>
+ *   <li>Member 4's TLS 1.3 {@link PrivateNoteService} ({@code server.host:port.notes}). Missing or
+ *       invalid TLS material leaves only private notes unavailable (nothing is bound on the notes port,
+ *       never a plaintext fallback); a notes-port bind failure aborts startup like the other services;</li>
  *   <li>the UDP {@link DiscoveryServer}, last, so the host is advertised only after every TCP service
  *       is listening.</li>
  * </ol>
  * A failure at any step closes everything already started and returns {@code 1}. Shutdown runs in
- * reverse order: discovery, files, chat, rooms.
+ * reverse order: discovery, notes, files, chat, rooms.
  */
 public final class ServerMain {
 
@@ -192,6 +196,27 @@ public final class ServerMain {
         }
         int boundFilesPort = fileServer.boundPort();
 
+        // M4: invalid TLS material makes only private notes unavailable; a bind failure aborts startup.
+        final PrivateNoteService notesService;
+        try {
+            notesService = PrivateNoteService.start(config, registry, System::getenv);
+        } catch (IOException e) {
+            closeCoreServices(fileServer, chatServer, roomControlServer);
+            err.println("[studylink-server] Failed to bind TLS private-note service on "
+                    + config.serverHost() + ":" + config.notesPort() + ": " + e.getMessage());
+            err.flush();
+            return 1;
+        }
+        String notesEndpoint = notesService.isRunning()
+                ? config.serverHost() + ":" + notesService.boundPort()
+                : null;
+        if (notesEndpoint == null) {
+            err.println("[studylink-server] WARNING: TLS private-note service unavailable: "
+                    + notesService.unavailableReason().orElse("unknown reason")
+                    + ". Other services keep running; notes are never accepted without TLS.");
+            err.flush();
+        }
+
         DiscoveryServer discoveryServer = new DiscoveryServer(config, registry, boundRoomsPort);
         try {
             discoveryServer.start();
@@ -199,7 +224,7 @@ public final class ServerMain {
             try {
                 discoveryServer.close();
             } finally {
-                closeCoreServices(fileServer, chatServer, roomControlServer);
+                closeNotesAndCoreServices(notesService, fileServer, chatServer, roomControlServer);
             }
             err.println("[studylink-server] Failed to bind UDP discovery/presence service on port "
                     + config.discoveryPort() + ": " + e.getMessage());
@@ -218,7 +243,7 @@ public final class ServerMain {
             try {
                 discoveryServer.close();
             } finally {
-                closeCoreServices(fileServer, chatServer, roomControlServer);
+                closeNotesAndCoreServices(notesService, fileServer, chatServer, roomControlServer);
             }
         }, "studylink-server-shutdown-hook");
 
@@ -232,7 +257,7 @@ public final class ServerMain {
 
         try {
             printStartupBanner(out, loaded, config, discoveryEndpoint, roomsEndpoint, chatEndpoint,
-                    filesEndpoint, fileStore);
+                    filesEndpoint, fileStore, notesEndpoint, notesService);
             if (onListeningCallback != null) {
                 onListeningCallback.accept(roomControlServer.boundAddress());
             }
@@ -245,7 +270,7 @@ public final class ServerMain {
             try {
                 discoveryServer.close();
             } finally {
-                closeCoreServices(fileServer, chatServer, roomControlServer);
+                closeNotesAndCoreServices(notesService, fileServer, chatServer, roomControlServer);
             }
             if (hookRegistered) {
                 try {
@@ -255,6 +280,9 @@ public final class ServerMain {
                 }
             }
             out.println("[studylink-server] UDP discovery/presence service stopped (" + discoveryEndpoint + ").");
+            if (notesEndpoint != null) {
+                out.println("[studylink-server] TLS private-note service stopped (" + notesEndpoint + ").");
+            }
             out.println("[studylink-server] TCP room-control service stopped (" + roomsEndpoint + ").");
             out.println("[studylink-server] NIO live room-chat service stopped (" + chatEndpoint + ").");
             out.println("[studylink-server] TCP file-transfer service stopped (" + filesEndpoint + ").");
@@ -279,6 +307,20 @@ public final class ServerMain {
         }
     }
 
+    /** M4: closes private notes first, then the core services in reverse start order. */
+    private static void closeNotesAndCoreServices(
+            PrivateNoteService notesService,
+            FileTransferServer fileServer,
+            ChatServer chatServer,
+            RoomControlServer roomControlServer
+    ) {
+        try {
+            notesService.close();
+        } finally {
+            closeCoreServices(fileServer, chatServer, roomControlServer);
+        }
+    }
+
     /** One-line description of a startup failure that keeps the root cause visible. */
     private static String describe(Exception e) {
         String message = String.valueOf(e.getMessage());
@@ -297,8 +339,11 @@ public final class ServerMain {
             String roomsEndpoint,
             String chatEndpoint,
             String filesEndpoint,
-            RoomFileStore fileStore
+            RoomFileStore fileStore,
+            String notesEndpoint,
+            PrivateNoteService notesService
     ) {
+        String notesUnavailable = "UNAVAILABLE: " + notesService.unavailableReason().orElse("unknown reason");
         String roomsSummary = config.rooms().stream()
                 .map(r -> r.displayName() + " [" + r.id() + "]")
                 .collect(Collectors.joining(", "));
@@ -319,6 +364,7 @@ public final class ServerMain {
                 case "M1" -> "LISTENING on " + roomsEndpoint;
                 case "M2" -> "LISTENING on " + discoveryEndpoint;
                 case "M3" -> "LISTENING on " + filesEndpoint;
+                case "M4" -> notesEndpoint != null ? "LISTENING on " + notesEndpoint + " (TLSv1.3)" : notesUnavailable;
                 case "M5" -> "LISTENING on " + chatEndpoint;
                 default -> service.status();
             };
@@ -340,6 +386,12 @@ public final class ServerMain {
         out.println("[studylink-server] File store recovery: " + recovery.recoveredTotal() + " file(s) recovered "
                 + recovery.recoveredPerRoom() + ", " + recovery.rejected().size() + " invalid bundle(s) removed, "
                 + cleared + " incomplete upload" + (cleared == 1 ? "" : "s") + " cleared");
+        if (notesEndpoint != null) {
+            out.println("[studylink-server] TLS 1.3 private-note service listening on " + notesEndpoint
+                    + " (host inbox in memory, max " + config.maxInboxNotesPerRoom() + " notes per room)");
+        } else {
+            out.println("[studylink-server] TLS private-note service " + notesUnavailable);
+        }
         out.println("Press Ctrl+C to stop the server.");
         out.flush();
     }
