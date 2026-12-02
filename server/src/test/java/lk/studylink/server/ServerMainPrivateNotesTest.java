@@ -32,6 +32,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 import lk.studylink.server.notes.ServerTlsContexts;
 import lk.studylink.server.notes.TestTlsMaterial;
 import lk.studylink.shared.model.NoteReceipt;
@@ -55,6 +56,10 @@ import org.junit.jupiter.api.io.TempDir;
  *       client receives no JSON.</li>
  *   <li>Valid TLS material but an occupied notes port: startup aborts with exit code 1, the core
  *       services are rolled back, and discovery never starts.</li>
+ *   <li>Milestone 5 (host inbox console): the in-process {@code run(...)} used by tests never starts the
+ *       console. The real {@code main} in a child JVM with piped standard input and output disables it
+ *       with a warning, still accepts notes, never runs commands written to its standard input, and never
+ *       prints note text or writes it to any file. Without TLS material the console is not started.</li>
  * </ul>
  * Loopback ports are reserved dynamically; TLS material is generated into {@code @TempDir}.
  */
@@ -124,6 +129,11 @@ class ServerMainPrivateNotesTest {
             assertTrue(banner.contains("LISTENING on 127.0.0.1:" + notesPort + " (TLSv1.3)"), () -> banner);
             assertTrue(banner.contains("TLS 1.3 private-note service listening on 127.0.0.1:" + notesPort), () -> banner);
             assertFalse(banner.contains("UNAVAILABLE"), () -> banner);
+            // Piped standard input and output: the host inbox console is disabled, notes are still accepted.
+            assertTrue(child.awaitOutput("WARNING: host inbox console disabled: standard input or output is not an "
+                    + "interactive terminal (redirected or piped). Private notes are still accepted", 10),
+                    () -> "expected the console-disabled warning; output:\n" + child.output());
+            assertFalse(child.output().contains("Host inbox console ready"), () -> child.output());
 
             try (RoomsSession amal = RoomsSession.helloAndJoin(roomsPort, "Amal", "netprog")) {
                 assertEquals(notesPort, amal.notesPort, "HELLO must advertise the notes port");
@@ -136,6 +146,9 @@ class ServerMainPrivateNotesTest {
                 assertEquals(first, retry, "a retry must return the original receipt");
                 assertEquals("netprog", first.roomId());
                 assertTrue(NoteProtocol.isValidNoteId(first.noteId()));
+
+                // Commands piped into the server's standard input must never run.
+                child.typeIntoStandardInput("list\nread " + first.noteId() + "\nhelp\nlist netprog\n");
 
                 // A plaintext client on the notes port never receives JSON.
                 try (Socket plain = new Socket()) {
@@ -150,9 +163,33 @@ class ServerMainPrivateNotesTest {
             // Allow the server's log lines for the requests above to be written.
             assertTrue(child.awaitOutput("Duplicate private-note request q-subprocess", 10),
                     () -> "expected the duplicate log line; output:\n" + child.output());
+            Thread.sleep(500); // time for any (wrongly) executed piped command to print
             String output = child.output();
             assertFalse(output.contains(MARKER), "server output must never contain note text");
             assertFalse(output.contains(host.keyStorePassword()), "server output must never contain the password");
+            for (String consoleOutput : List.of("inbox> ", "Private notes in memory", "(end of note",
+                    "Host inbox commands", "Unknown command")) {
+                assertFalse(output.contains(consoleOutput),
+                        () -> "a piped command ran (" + consoleOutput + "):\n" + output);
+            }
+        }
+        assertNoFileContains(tempDir, MARKER);
+    }
+
+    @Test
+    @Timeout(value = 90, unit = TimeUnit.SECONDS)
+    void withoutTlsMaterialTheRealServerDoesNotStartTheHostInboxConsole() throws Exception {
+        int[] ports = reserveDistinctLoopbackPorts(5);
+        Path configFile = writeConfig("console-no-tls.properties", ports,
+                tempDir.resolve("no-such-dir").resolve("host.p12"));
+
+        try (ChildServer child = ChildServer.start(configFile, tempDir, "unused-test-password")) {
+            assertTrue(child.awaitOutput("Host inbox console not started: private notes are unavailable.", 45),
+                    () -> "expected the console-not-started line; output:\n" + child.output());
+            String output = child.output();
+            assertTrue(output.contains("TLS private-note service UNAVAILABLE"), () -> output);
+            assertFalse(output.contains("host inbox console disabled"), "the terminal is not checked without notes");
+            assertFalse(output.contains("Host inbox console ready"), () -> output);
         }
     }
 
@@ -216,6 +253,7 @@ class ServerMainPrivateNotesTest {
             assertTrue(listening.await(10, TimeUnit.SECONDS),
                     () -> "server did not start; stderr:\n" + err.toString(StandardCharsets.UTF_8));
 
+            assertFalse(hostConsoleThreadAlive(), "run(...) must never start the host inbox console");
             try (RoomsSession kasun = RoomsSession.helloAndJoin(ports[1], "Kasun", "netprog")) {
                 assertEquals(ports[4], kasun.notesPort, "HELLO still advertises the configured notes port");
                 verifyFileList(ports[3], kasun.binding);
@@ -225,7 +263,11 @@ class ServerMainPrivateNotesTest {
 
             stopSignal.countDown();
             int code = exit.get(15, TimeUnit.SECONDS);
-            return new RunResult(code, out.toString(StandardCharsets.UTF_8), err.toString(StandardCharsets.UTF_8));
+            String stdout = out.toString(StandardCharsets.UTF_8);
+            String stderr = err.toString(StandardCharsets.UTF_8);
+            assertFalse(stdout.contains("Host inbox console") || stderr.contains("host inbox console"),
+                    "run(...) reports nothing about the host inbox console");
+            return new RunResult(code, stdout, stderr);
         } finally {
             stopSignal.countDown();
             runner.shutdownNow();
@@ -372,6 +414,13 @@ class ServerMainPrivateNotesTest {
             return output.toString();
         }
 
+        /** Writes text to the child's standard input (a pipe, never an interactive terminal). */
+        void typeIntoStandardInput(String text) throws IOException {
+            OutputStream stdin = process.getOutputStream();
+            stdin.write(text.getBytes(StandardCharsets.UTF_8));
+            stdin.flush();
+        }
+
         boolean awaitOutput(String expected, int seconds) throws InterruptedException {
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds);
             while (System.nanoTime() < deadline) {
@@ -431,6 +480,33 @@ class ServerMainPrivateNotesTest {
                 """.formatted(ports[0], ports[1], ports[2], ports[3], ports[4], dataDir, store);
         Files.writeString(file, content, StandardCharsets.UTF_8);
         return file;
+    }
+
+    private static boolean hostConsoleThreadAlive() {
+        return Thread.getAllStackTraces().keySet().stream()
+                .anyMatch(t -> "studylink-host-console".equals(t.getName()) && t.isAlive());
+    }
+
+    /** No file under {@code root} (data directory, stores, configuration) contains {@code text} as UTF-8. */
+    private static void assertNoFileContains(Path root, String text) throws IOException {
+        byte[] needle = text.getBytes(StandardCharsets.UTF_8);
+        List<Path> files;
+        try (Stream<Path> walk = Files.walk(root)) {
+            files = walk.filter(Files::isRegularFile).toList();
+        }
+        assertFalse(files.isEmpty(), "expected the server's files under " + root);
+        for (Path file : files) {
+            byte[] content = Files.readAllBytes(file);
+            for (int i = 0; i + needle.length <= content.length; i++) {
+                int j = 0;
+                while (j < needle.length && content[i + j] == needle[j]) {
+                    j++;
+                }
+                if (j == needle.length) {
+                    throw new AssertionError("note text found in a durable file: " + root.relativize(file));
+                }
+            }
+        }
     }
 
     private static Socket connectPlain(int port) throws IOException {

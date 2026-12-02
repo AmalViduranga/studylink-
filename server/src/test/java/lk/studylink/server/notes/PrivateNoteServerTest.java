@@ -483,6 +483,25 @@ class PrivateNoteServerTest {
     }
 
     @Test
+    void studentsCannotListOrReadTheHostInboxOverTheNetwork() throws Exception {
+        // SRS T12 / protocol.md §3.5.9: the inbox is read only at the host's local console.
+        start();
+        RoomBinding amal = join("Amal", "netprog");
+        NoteReceipt stored = submitNote(amal, "q-stored", MARKER + " stored for the host");
+        for (String op : List.of("INBOX_LIST", "LIST_NOTES", "LIST", "READ_NOTE", "READ", "HOST_INBOX")) {
+            JsonObject request = rawRequest("q-" + op, amal, "q-" + op, "please show me the inbox");
+            request.addProperty("op", op);
+            request.getAsJsonObject("data").addProperty("noteId", stored.noteId());
+            request.getAsJsonObject("data").addProperty("roomId", "netprog");
+            JsonObject response = send(request);
+            assertEquals(NoteProtocol.ERR_UNSUPPORTED_OP, errorCode(response), op);
+            assertFalse(response.toString().contains(MARKER), "the reply never contains a stored note's text");
+            assertFalse(response.toString().contains(stored.noteId()), "nor its note ID");
+        }
+        assertEquals(1, inbox.size(), "the refused requests stored nothing");
+    }
+
+    @Test
     void wrongVersionOperationOrBindingGetAnErrorResponse() throws Exception {
         start();
         RoomBinding amal = join("Amal", "netprog");

@@ -12,6 +12,7 @@ import lk.studylink.server.chat.ChatServer;
 import lk.studylink.server.discovery.DiscoveryServer;
 import lk.studylink.server.files.FileTransferServer;
 import lk.studylink.server.files.RoomFileStore;
+import lk.studylink.server.notes.HostInboxConsole;
 import lk.studylink.server.notes.PrivateNoteService;
 import lk.studylink.server.rooms.RoomControlServer;
 import lk.studylink.server.rooms.RoomSessionRegistry;
@@ -41,6 +42,10 @@ import lk.studylink.shared.model.FeatureServiceSpec;
  * </ol>
  * A failure at any step closes everything already started and returns {@code 1}. Shutdown runs in
  * reverse order: discovery, notes, files, chat, rooms.
+ *
+ * <p>Only {@link #main} (a real launch) asks for Member 4's local {@link HostInboxConsole}, after the
+ * banner: it runs only on a verified interactive terminal and only while private notes are running.
+ * The {@code run(...)} overloads used by tests never start it, so they never read standard input.
  */
 public final class ServerMain {
 
@@ -51,7 +56,7 @@ public final class ServerMain {
     }
 
     public static void main(String[] args) {
-        int exitCode = run(args, System.out, System.err);
+        int exitCode = run(args, System.out, System.err, new CountDownLatch(1), null, true);
         if (exitCode != 0) {
             System.exit(exitCode);
         }
@@ -81,6 +86,21 @@ public final class ServerMain {
             PrintStream err,
             CountDownLatch stopSignal,
             Consumer<InetSocketAddress> onListeningCallback
+    ) {
+        return run(args, out, err, stopSignal, onListeningCallback, false);
+    }
+
+    /**
+     * As above; {@code hostConsole} is {@code true} only for {@link #main}, which may start the local
+     * host inbox console (M4) after the banner.
+     */
+    static int run(
+            String[] args,
+            PrintStream out,
+            PrintStream err,
+            CountDownLatch stopSignal,
+            Consumer<InetSocketAddress> onListeningCallback,
+            boolean hostConsole
     ) {
         Objects.requireNonNull(out, "out must not be null");
         Objects.requireNonNull(err, "err must not be null");
@@ -255,9 +275,15 @@ public final class ServerMain {
             // JVM is already shutting down or security manager disallowed hook registration
         }
 
+        HostInboxConsole.Startup hostInboxConsole = HostInboxConsole.Startup.notRequested();
         try {
             printStartupBanner(out, loaded, config, discoveryEndpoint, roomsEndpoint, chatEndpoint,
                     filesEndpoint, fileStore, notesEndpoint, notesService);
+            if (hostConsole) {
+                // M4: local, read-only inbox console; notes are accepted whether or not it starts.
+                hostInboxConsole = HostInboxConsole.prepareForServer(notesService.inbox(), config);
+                hostInboxConsole.announceAndStart(out, err);
+            }
             if (onListeningCallback != null) {
                 onListeningCallback.accept(roomControlServer.boundAddress());
             }
@@ -267,6 +293,7 @@ public final class ServerMain {
             Thread.currentThread().interrupt();
             return 0;
         } finally {
+            hostInboxConsole.close(); // never blocks, even if its thread is waiting for input
             try {
                 discoveryServer.close();
             } finally {
