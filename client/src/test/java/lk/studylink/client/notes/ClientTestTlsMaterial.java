@@ -32,10 +32,10 @@ import lk.studylink.shared.config.StudyLinkConfig;
  * into a JUnit {@code @TempDir}; nothing is committed. Store passwords are random per run and reach
  * {@code keytool} only through an environment variable ({@code -storepass:env}).
  */
-final class ClientTestTlsMaterial {
+public final class ClientTestTlsMaterial {
 
     /** SAN for loopback tests. */
-    static final String SAN_LOOPBACK = "IP:127.0.0.1,DNS:localhost";
+    public static final String SAN_LOOPBACK = "IP:127.0.0.1,DNS:localhost";
 
     private static final String ALIAS = "studylink-host";
     private static final String STORE_TYPE = "PKCS12";
@@ -45,15 +45,15 @@ final class ClientTestTlsMaterial {
     }
 
     /** A host identity: keystore (key + self-signed certificate) and a truststore holding only the certificate. */
-    record Identity(Path keyStore, String keyStorePassword, Path trustStore, String trustStorePassword) {
+    public record Identity(Path keyStore, String keyStorePassword, Path trustStore, String trustStorePassword) {
 
         /** Environment lookup that supplies this identity's truststore password. */
-        Function<String, String> trustEnv() {
+        public Function<String, String> trustEnv() {
             return name -> ClientTlsContexts.TRUSTSTORE_PASSWORD_ENV.equals(name) ? trustStorePassword : null;
         }
 
         /** A configuration whose {@code tls.clientTrustStore} is this identity's truststore. */
-        StudyLinkConfig clientConfig() throws ConfigException {
+        public StudyLinkConfig clientConfig() throws ConfigException {
             return config(Map.of("tls.clientTrustStore", trustStore.toAbsolutePath().toString()));
         }
 
@@ -61,7 +61,7 @@ final class ClientTestTlsMaterial {
          * A raw server context from this keystore (no validity checks), for fake test servers. The caller
          * restricts the listener's protocols.
          */
-        SSLContext rawServerContext() throws IOException, GeneralSecurityException {
+        public SSLContext rawServerContext() throws IOException, GeneralSecurityException {
             KeyStore keyStore = KeyStore.getInstance(STORE_TYPE);
             try (InputStream in = Files.newInputStream(this.keyStore)) {
                 keyStore.load(in, keyStorePassword.toCharArray());
@@ -75,17 +75,17 @@ final class ClientTestTlsMaterial {
     }
 
     /** Generates a valid identity (30 days) with the given SAN. */
-    static Identity create(Path dir, String name, String san) throws IOException, GeneralSecurityException {
+    public static Identity create(Path dir, String name, String san) throws IOException, GeneralSecurityException {
         return generate(dir, name, san, null, 30);
     }
 
     /** Generates an identity whose certificate expired yesterday. */
-    static Identity createExpired(Path dir, String name) throws IOException, GeneralSecurityException {
+    public static Identity createExpired(Path dir, String name) throws IOException, GeneralSecurityException {
         return generate(dir, name, SAN_LOOPBACK, "-10d", 9);
     }
 
     /** Writes an empty PKCS12 store protected by {@code password}. */
-    static Path writeEmptyStore(Path dir, String password) throws IOException, GeneralSecurityException {
+    public static Path writeEmptyStore(Path dir, String password) throws IOException, GeneralSecurityException {
         KeyStore empty = KeyStore.getInstance(STORE_TYPE);
         empty.load(null, null);
         Path file = dir.resolve("empty-" + UUID.randomUUID() + ".p12");
@@ -94,7 +94,7 @@ final class ClientTestTlsMaterial {
     }
 
     /** A real configuration on loopback with the given overrides; nothing is bound or created. */
-    static StudyLinkConfig config(Map<String, String> overrides) throws ConfigException {
+    public static StudyLinkConfig config(Map<String, String> overrides) throws ConfigException {
         Properties props = new Properties();
         props.setProperty("server.host", "127.0.0.1");
         props.setProperty("port.discovery", "45400");
