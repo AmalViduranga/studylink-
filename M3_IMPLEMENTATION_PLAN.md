@@ -26,7 +26,7 @@ A stage is complete only when its listed verification has passed. Writing the co
 | ☑ | S11 | Client `FileClient`: verified download | S10 | Completed and verified (2026-12-02; FileClientTest 57 + FileClientIntegrationTest 10 = 67 tests ×5 runs; all-module `test`: shared 362, server 242 (4 symlink skips), client 110, with M5 fixed-port test excluded because a local server PID 14120 held 45402; full `verify` ran but failed only on that test; JARs not repackaged; the S12 full `verify` (no exclusions) later covered S11 too and repackaged both JARs) |
 | ☑ | S12 | Swing `SharedFilesPanel` (standalone) | S11 | Completed and verified (2026-12-02; SharedFilesPanelTest 12 + FileClient list-cancel 1, client file/UI tests 80 ×4 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 123; JARs repackaged, check-config OK) |
 | ☑ | S13 | `StarterFrame` integration + room-binding sync/cancellation | S09, S12 | Completed and verified (2026-12-02; SharedFilesRoomSyncTest 6 incl. a real StarterFrame test, with SharedFilesPanelTest + RoomLifecyclePanelTest 28 ×4 runs; full reactor `verify` with no exclusions: shared 362, server 243 (5 skips: 4 symlink + 1 environment-dependent watchdog self-skip), client 129; JARs repackaged, check-config OK) |
-| ☐ | S14 | Acceptance tests (T07/T08/T10/T12), evidence & docs status | S13 | Not started |
+| ☑ | S14 | Acceptance tests (T07/T08/T10/T12), evidence & docs status | S13 | Completed and verified (2026-12-02; FileSharingAcceptanceTest 4 ×5 runs; full reactor `verify` with no exclusions: shared 362, server 243 (4 symlink skips), client 133; JARs repackaged, check-config OK; manual items in §8 remain) |
 
 Critical path: S01 → S02 → S03 → S04 → S05 → S06 → S07 → S08 → S09/S10 → S11 → S12 → S13 → S14.
 S09 and S10 can run in either order once S08 is done.
@@ -177,45 +177,45 @@ Update the stage tracker (§0) and the relevant parts of this file and `CLAUDE.m
 
 | ☐ | ID | Requirement | Stage(s) |
 |---|---|---|---|
-| ☐ | R01 | FILE_LIST returns only committed files of the binding's current room: `fileId`, `name`, `size`, `sha256` (F08) | S03, S06 |
-| ☐ | R02 | Unique server-generated file ID per upload; same display name gives distinct IDs (F09, §5.3) | S04, S07 |
-| ☐ | R03 | FILE_PUT exchange: metadata → `READY` → exactly `size` raw bytes → final receipt with `fileId` (§6.3, protocol §3.4) | S03, S07, S10 |
-| ☐ | R04 | FILE_GET: request (binding + `fileId`) → header (`size`, `sha256`) → exactly `size` raw bytes (§6.3) | S03, S08, S11 |
-| ☐ | R05 | A dedicated TCP connection per operation, on port 45403 (`port.files`) | S06, S10 |
-| ☐ | R06 | 4-byte big-endian length-prefixed UTF-8 JSON frames for metadata via `FrameCodec`; raw bytes only after `READY`/header | S03, S06 |
-| ☐ | R07 | Binding checked for every operation before streaming; `STALE_BINDING` on failure (§6.4, Q03) | S06–S08 |
-| ☐ | R08 | Upload binding re-checked immediately before publication under the membership guard (`executeIfCurrent`) (§6.4) | S07 |
-| ☐ | R09 | Stale binding during upload: no commit, staging deleted, catalogue unchanged (F10, Q03, T12) | S07, S08 |
-| ☐ | R10 | Old transfers cancelled on a room switch: client cancels; server aborts on invalidation (§6.4) | S08, S13 |
-| ☐ | R11 | Downloads cannot cross rooms; another room's file ID is not retrievable (§6.1 journey, T12) | S04, S08 |
-| ☐ | R12 | `ThreadPoolExecutor` with exactly 4 workers and a bounded queue of 8, from config (Q06) | S06 |
-| ☐ | R13 | `BUSY` when 4 are active and 8 are queued; readable error, connection closed (§5.3, Q06, T08) | S06, S10 |
-| ☐ | R14 | A slow transfer never blocks other transfers, the Swing UI or the M5 selector (§5.3, Q02) | S06, S12, S14 |
-| ☐ | R15 | Only nonempty `.pdf`/`.txt` (case-insensitive extension) (F09, §6.4) | S02, S07 |
-| ☐ | R16 | Size 1..5,242,880 bytes (`limits.maxFileSizeBytes`); above it gives `TOO_LARGE`; 0 gives `INVALID_FILE` | S02, S07 |
-| ☐ | R17 | Display basename ≤ 100 UTF-8 bytes; no `/`, `\`, traversal (`.`/`..`), NUL or control characters → `INVALID_FILE` (§6.4) | S02, S07 |
-| ☐ | R18 | ≤ 25 completed files per room (`limits.maxFilesPerRoom`) → `ROOM_FILE_LIMIT`; safe under concurrency | S04, S07 |
-| ☐ | R19 | SHA-256 (`MessageDigest`) computed while streaming; byte count and digest verified before commit (F09, Q04) | S02, S07 |
-| ☐ | R20 | Upload streamed to disk without buffering the whole file in memory | S07, S10 |
-| ☐ | R21 | Temporary staging bundle under `data.dir`, on the same filesystem as the catalogue | S04 |
-| ☐ | R22 | Atomic publication of a complete bundle (bytes + metadata) | S04 |
-| ☐ | R23 | Only complete, verified uploads become visible in FILE_LIST (Q04) | S04, S07 |
-| ☐ | R24 | Storage isolated by room; paths resolved only from server-generated IDs and configured room IDs (§6.4) | S04 |
-| ☐ | R25 | Committed files and metadata survive a server restart (F14) | S05, S14 |
-| ☐ | R26 | Startup rebuilds the catalogue from committed bundles and discards incomplete or invalid ones (§5.3, T10) | S05 |
-| ☐ | R27 | Cleanup on truncation, disconnect, digest mismatch, disk error or stale binding; catalogue stays usable (F10) | S07 |
-| ☐ | R28 | Readable response for a stalled transfer or disconnected client (§5.3) | S06, S07, S10 |
-| ☐ | R29 | Client verifies the byte count and SHA-256 before exposing a download (`.part` → move) (F08, Q04) | S11 |
-| ☐ | R30 | Client upload returns the ID only after server commit (§5.3 interface) | S10 |
-| ☐ | R31 | Client network and file I/O off the EDT; UI updates on the EDT (`invokeLater`) (AGENTS §4.3) | S12 |
-| ☐ | R32 | Progress indicator in the Shared files tab; user can keep working (§2, Q09) | S12 |
-| ☐ | R33 | Two parallel transfers; a 100 ms Swing timer never > 500 ms late (Q02, T07) | S12, S14 |
-| ☐ | R34 | After an uncertain completion, the client refreshes the catalogue before retrying (§6.4) | S12 |
-| ☐ | R35 | Server lifecycle: file service started with the others, rollback on bind failure, released on shutdown | S09 |
-| ☐ | R36 | Headless CI: `--help`/`--check-config` unaffected; tests on port 0 with timeouts | all |
-| ☐ | R37 | Keyboard-usable file selection, readable transfer states (Q08/Q09, T11) | S12 |
-| ☐ | R38 | Acceptance: T07 parallel files, T08 limits, T10 recovery (with M1), T12 stale binding (with M1/M4/M5) | S14 |
-| ☐ | R39 | Interface names match the SRS: `FileClient.list(binding)`, `upload(binding, path, progress)`, `download(binding, id, target)` | S10, S11 |
+| ☑ | R01 | FILE_LIST returns only committed files of the binding's current room: `fileId`, `name`, `size`, `sha256` (F08) | S03, S06 |
+| ☑ | R02 | Unique server-generated file ID per upload; same display name gives distinct IDs (F09, §5.3) | S04, S07 |
+| ☑ | R03 | FILE_PUT exchange: metadata → `READY` → exactly `size` raw bytes → final receipt with `fileId` (§6.3, protocol §3.4) | S03, S07, S10 |
+| ☑ | R04 | FILE_GET: request (binding + `fileId`) → header (`size`, `sha256`) → exactly `size` raw bytes (§6.3) | S03, S08, S11 |
+| ☑ | R05 | A dedicated TCP connection per operation, on port 45403 (`port.files`) | S06, S10 |
+| ☑ | R06 | 4-byte big-endian length-prefixed UTF-8 JSON frames for metadata via `FrameCodec`; raw bytes only after `READY`/header | S03, S06 |
+| ☑ | R07 | Binding checked for every operation before streaming; `STALE_BINDING` on failure (§6.4, Q03) | S06–S08 |
+| ☑ | R08 | Upload binding re-checked immediately before publication under the membership guard (`executeIfCurrent`) (§6.4) | S07 |
+| ☑ | R09 | Stale binding during upload: no commit, staging deleted, catalogue unchanged (F10, Q03, T12) | S07, S08 |
+| ☑ | R10 | Old transfers cancelled on a room switch: client cancels; server aborts on invalidation (§6.4) | S08, S13 |
+| ☑ | R11 | Downloads cannot cross rooms; another room's file ID is not retrievable (§6.1 journey, T12) | S04, S08 |
+| ☑ | R12 | `ThreadPoolExecutor` with exactly 4 workers and a bounded queue of 8, from config (Q06) | S06 |
+| ☑ | R13 | `BUSY` when 4 are active and 8 are queued; readable error, connection closed (§5.3, Q06, T08) | S06, S10 |
+| ◐ | R14 | A slow transfer never blocks other transfers, the Swing UI or the M5 selector (§5.3, Q02) | S06, S12, S14 (S14: automated for transfers and the Swing EDT; file I/O never runs on the M5 selector by design (separate service threads); chat-during-transfers in the real app is a pending manual check (see "S14 — remaining manual acceptance checks")) |
+| ☑ | R15 | Only nonempty `.pdf`/`.txt` (case-insensitive extension) (F09, §6.4) | S02, S07 |
+| ☑ | R16 | Size 1..5,242,880 bytes (`limits.maxFileSizeBytes`); above it gives `TOO_LARGE`; 0 gives `INVALID_FILE` | S02, S07 |
+| ☑ | R17 | Display basename ≤ 100 UTF-8 bytes; no `/`, `\`, traversal (`.`/`..`), NUL or control characters → `INVALID_FILE` (§6.4) | S02, S07 |
+| ☑ | R18 | ≤ 25 completed files per room (`limits.maxFilesPerRoom`) → `ROOM_FILE_LIMIT`; safe under concurrency | S04, S07 |
+| ☑ | R19 | SHA-256 (`MessageDigest`) computed while streaming; byte count and digest verified before commit (F09, Q04) | S02, S07 |
+| ☑ | R20 | Upload streamed to disk without buffering the whole file in memory | S07, S10 |
+| ☑ | R21 | Temporary staging bundle under `data.dir`, on the same filesystem as the catalogue | S04 |
+| ☑ | R22 | Atomic publication of a complete bundle (bytes + metadata) | S04 |
+| ☑ | R23 | Only complete, verified uploads become visible in FILE_LIST (Q04) | S04, S07 |
+| ☑ | R24 | Storage isolated by room; paths resolved only from server-generated IDs and configured room IDs (§6.4) | S04 |
+| ☑ | R25 | Committed files and metadata survive a server restart (F14) | S05, S14 |
+| ☑ | R26 | Startup rebuilds the catalogue from committed bundles and discards incomplete or invalid ones (§5.3, T10) | S05 |
+| ☑ | R27 | Cleanup on truncation, disconnect, digest mismatch, disk error or stale binding; catalogue stays usable (F10) | S07 |
+| ☑ | R28 | Readable response for a stalled transfer or disconnected client (§5.3) | S06, S07, S10 |
+| ☑ | R29 | Client verifies the byte count and SHA-256 before exposing a download (`.part` → move) (F08, Q04) | S11 |
+| ☑ | R30 | Client upload returns the ID only after server commit (§5.3 interface) | S10 |
+| ☑ | R31 | Client network and file I/O off the EDT; UI updates on the EDT (`invokeLater`) (AGENTS §4.3) | S12 |
+| ☑ | R32 | Progress indicator in the Shared files tab; user can keep working (§2, Q09) | S12 |
+| ☑ | R33 | Two parallel transfers; a 100 ms Swing timer never > 500 ms late (Q02, T07) | S12, S14 |
+| ☑ | R34 | After an uncertain completion, the client refreshes the catalogue before retrying (§6.4) | S12 |
+| ☑ | R35 | Server lifecycle: file service started with the others, rollback on bind failure, released on shutdown | S09 |
+| ☑ | R36 | Headless CI: `--help`/`--check-config` unaffected; tests on port 0 with timeouts | all |
+| ◐ | R37 | Keyboard-usable file selection, readable transfer states (Q08/Q09, T11) | S12 (S14: mnemonics Alt+R/U/D, focusable buttons and readable transfer rows implemented; keyboard-only use is a pending manual check (see "S14 — remaining manual acceptance checks")) |
+| ☑ | R38 | Acceptance: T07 parallel files, T08 limits, T10 recovery (with M1), T12 stale binding (with M1/M4/M5) | S14 |
+| ☑ | R39 | Interface names match the SRS: `FileClient.list(binding)`, `upload(binding, path, progress)`, `download(binding, id, target)` | S10, S11 |
 
 ---
 
@@ -1216,10 +1216,49 @@ Ctrl+C on the server runs `ServerMain`'s shutdown hook, which closes every liste
 
 ---
 
+**S14 outcome (2026-12-02).**
+- **Tests added:** `client/src/test/.../files/FileSharingAcceptanceTest.java` (4). It runs the SRS M3 journeys end to end, real `FileClient` against the real server, store and registry:
+  - **T07:** an upload and a download provably overlapping (latch); both digests verified; listing correct.
+  - **T08:** 5 MiB accepted, +1 and `.exe` rejected, duplicate names get distinct IDs, a digest mismatch is rejected, only verified files are listed, staging is empty.
+  - **T10:** a completed upload, an interrupted one and planted crash staging; restart with a new registry and store on the same `data.dir`; staging cleared, old sessions `STALE_BINDING`, the rejoined student lists and downloads exactly the completed file.
+  - **T12:** a room switch during an upload commits nothing in either room; stale `FILE_LIST`/`FILE_GET`/`FILE_PUT` are rejected; the fresh binding works and gets `FILE_NOT_FOUND` for the old room's ID.
+  - Nothing else was duplicated: the rest of the map reuses the S02–S13 tests (see the evidence document §1.1).
+- **No production code changed in S14.** The review of S01–S13 against the source found no defect needing a fix.
+  - The plan's planned test-class names (`FileAcceptanceTest`, `FileParallelTransferAcceptanceTest`) were consolidated into `FileSharingAcceptanceTest`, plus the existing Q02 timer test in `SharedFilesPanelTest`.
+- **Documentation:**
+  - New `docs/testing/T07-T08-T10-T12-file-sharing.md`: evidence, automated vs user-reported manual results, skips and why, outstanding items.
+  - `docs/testing/test-plan.md`: M3 status of T07/T08/T10/T12 plus a link.
+  - `README.md`: M3 rows of the status table, and new §7.1 "Using Shared Files (M3)" (run, use, verify, limits, storage/restart, errors, tests).
+  - `docs/architecture/protocol.md`: the stale header status line only; the §3.4 contract is unchanged.
+  - `CLAUDE.md` §F.
+- **Verification** (`.\mvnw.cmd -o verify`, no filters, no running StudyLink process):
+  - shared 362/0/0/0;
+  - server 243 run, 0 failures, 0 errors, 4 skipped (`RoomFileStoreRecoveryTest$LinksAndJunctions` symlink cases: no Windows symlink privilege). The real-blocked-write watchdog test ran this time;
+  - client 133/0/0/0;
+  - JARs rebuilt; both `--check-config` OK.
+- **Manual GUI checks reported by the M3 owner after S13** (all passed):
+  - one tab, detached before join;
+  - join attaches;
+  - A uploads and B sees it;
+  - B downloads with a matching SHA-256;
+  - no overwrite;
+  - a room switch updates the list;
+  - leave/disconnect detaches.
+- **Requirements:** R01–R39 ticked, except R14 and R37, which are partially verified (◐; manual parts in §8).
+
+**S14 — remaining manual acceptance checks (not yet reported):**
+1. **T07 with chat:** two clients in one room; start a ~5 MB upload in A and a download in B at the same time, while sending chat messages. Chat stays responsive, and both transfers finish with matching SHA-256.
+2. **T10 with the packaged server:** upload a file, Ctrl+C the server, start it again (banner: `File store recovery: 1 file(s) recovered …`), reconnect, rejoin and download it. Hashes match.
+3. **Cancel in the real window:** start a large upload, press Cancel; the row shows "Cancelled" and the file is not listed. Repeat for a download; no file or `.part` remains in the chosen folder.
+4. **Keyboard only:** reach the Shared Files tab, use Alt+R / Alt+U / Alt+D and the file dialogs without a mouse.
+5. **Two laptops (Q08/T11):** host firewall allows TCP 45403; a client on another laptop lists, uploads and downloads.
+
+
 ## 7. Items to communicate to other members
 - **M1 / group leader:**
   - The FILE_* contract (S01) and the additive codes `FILE_NOT_FOUND` and `STORAGE_ERROR`.
   - The planned minimal edits to `ServerMain` (S09), `ServerStarterAndSocketSmokeTest` `data.dir` (S09) and `StarterFrame` (S13).
   - `executeIfCurrent` will hold the registry lock only for an atomic directory move plus a map insert.
 - **M5:** `ChatServerIntegrationTest.bindsToConfiguredDefaultPort45402AndServesClient` uses fixed port 45402 and fails whenever a local server is running (this goes against the AGENTS.md ephemeral-port rule).
-- **Team:** the README "Current capabilities" table still lists M2 as planned. CONTRIBUTING names the M3 branch `feat/file-transfers`; the current branch is `feature/concurrent-file-transfers`.
+- **M1 / group leader (still outstanding at S14):** review of the shared room-ID rule (`RoomDefinition.isSafeId` enforced by `ConfigLoader`, `protocol.md` §2). No approval is recorded in the repository.
+- **Team:** the README "Current capabilities" table was stale for M2 (S14 updated only the M3 rows and now defers M2/M4 status to their owners). CONTRIBUTING names the M3 branch `feat/file-transfers`; the current branch is `feature/concurrent-file-transfers`.

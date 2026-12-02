@@ -76,20 +76,23 @@ Key existing contracts that M3 consumes (verified 2026-12-01):
 8. **Git is read-only for Claude:** never commit, push, stage, branch, merge, rebase, reset, clean, stash or amend. The user does all Git operations; end each task with a suggested commit message. Never commit `config/studylink.properties`, `local/`, `var/`, `*.p12`, `target/`.
 9. Keep section F below and the stage tracker in `M3_IMPLEMENTATION_PLAN.md` up to date whenever M3 status materially changes.
 
-## F. Project status (verified by audit on 2026-12-01, branch `feature/concurrent-file-transfers` @ `048f22b`)
+## F. Project status (updated 2026-12-02 at the end of M3 S14, branch `feature/concurrent-file-transfers`, HEAD `9e198a5` + S14 working tree)
 
-**Implemented and verified (source + passing tests):**
-- Build: the reactor builds both shaded JARs. Manifest main classes are correct. `--help` and `--check-config` work.
-- M1 rooms: `FrameCodec`, `RoomSessionRegistry` (`MembershipView`), `RoomControlServer`, `RoomClient`, `RoomLifecyclePanel`.
-- M2 discovery/presence: `DiscoveryServer`, `PresenceRegistry`, `DiscoveryClient`, `PresenceClient`, and the panels, all wired into `ServerMain` and `StarterFrame`.
-- M5 chat: `NioFrameAccumulator`, `ChatProtocol`, `ChatServer`, `ChatClient`, `ChatPanel`, all wired.
-- Test run on 2026-12-01 (`mvnw test`): shared 61/61, server 46/47, client 43/43. The one error was `ChatServerIntegrationTest.bindsToConfiguredDefaultPort45402...` getting "Address already in use", because a local StudyLink server was running on 45402. This is environmental.
+**M3 is implemented and verified (S01–S14):**
+- **Shared:** `FileRecord`, `FileTransferRules`, `FileProtocol`, `FileProtocolException`, and `RoomDefinition.isSafeId` (enforced in `ConfigLoader`).
+- **Server:** `RoomFileStore` (staging, `ATOMIC_MOVE` publication, recovery), `FileTransferServer` (4+8 pool, `BUSY`, `FILE_LIST`/`PUT`/`GET`, cancellation on binding invalidation, download watchdog), all wired into `ServerMain`.
+- **Client:** `FileClient` (list/upload/download, cancellation, verified `.part` downloads), `SharedFilesPanel`, and `SharedFilesRoomSync`; the "Shared Files" tab is in `StarterFrame`.
+- **Last full verification** (`.\mvnw.cmd -o verify`, no exclusions, 2026-12-02): shared 362/362; server 243 run, 0 failures, 4 skipped (Windows symlink tests without Developer Mode); client 133/133.
+- **Evidence:** `docs/testing/T07-T08-T10-T12-file-sharing.md`, which also records the user-reported manual GUI checks.
 
-**Not implemented:**
-- **M3 files: nothing exists yet.** `server.files` and `client.files` contain only `.gitkeep`. There is no `FileProtocol`, no file models, no SHA-256 helper, and no Shared files tab. `ServerMain` does not bind 45403. `HELLO` already advertises `filesTcp = config.filesPort()`.
-- M4 notes: only `.gitkeep`. No TLS material in `local/`.
+**Other members (not M3):** M1 rooms, M2 discovery/presence and M5 chat are integrated; M4 notes is not implemented. Their status belongs to their owners.
 
-**Design decisions:** the previously open questions (FILE_* JSON schemas, binding inside `data`, `BUSY` with a `null` id, `f-<uuid>` file IDs, the 25-file limit enforced at commit, early abort on invalidation, storage layout/recovery, pool shutdown, `ServerMain` start order, Shared Files tab sync) are resolved in `M3_IMPLEMENTATION_PLAN.md` §4 (D1–D10). S01 freezes them into `protocol.md` §3.4 before any code is written.
+**Outstanding:**
+- M1/group-leader review of the room-ID rule (no approval recorded in the repository).
+- The manual checks in `M3_IMPLEMENTATION_PLAN.md` under "S14 — remaining manual acceptance checks".
+- `ChatServerIntegrationTest` (M5) still binds fixed port 45402: stop any local server before `verify`.
+
+**Design decisions:** D1–D10 are in `M3_IMPLEMENTATION_PLAN.md` §4. The wire contract is frozen in `protocol.md` §3.4.
 
 ### M3 progress
-The authoritative 14-stage tracker (S01–S14) lives in `M3_IMPLEMENTATION_PLAN.md` §0. As of 2026-12-01 (HEAD `8ac461d`), all stages are **Not started**.
+The authoritative 14-stage tracker (S01–S14) lives in `M3_IMPLEMENTATION_PLAN.md` §0. All stages are completed and verified, with the outstanding items listed there.
