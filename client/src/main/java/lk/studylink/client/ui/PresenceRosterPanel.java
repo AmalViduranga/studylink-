@@ -228,7 +228,7 @@ public final class PresenceRosterPanel extends JPanel {
     private void initializeLayout() {
         setLayout(new BorderLayout(6, 6));
         setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Online Room Members (UDP Presence — M2)"),
+                BorderFactory.createTitledBorder("Online members"),
                 BorderFactory.createEmptyBorder(6, 8, 6, 8)
         ));
 
@@ -243,7 +243,7 @@ public final class PresenceRosterPanel extends JPanel {
 
         JPanel footer = new JPanel(new BorderLayout(6, 4));
         statusLabel.setForeground(SUBTLE_COLOR);
-        footer.add(statusLabel, BorderLayout.CENTER);
+        footer.add(statusLabel, BorderLayout.NORTH);
         footer.add(pauseResumeButton, BorderLayout.SOUTH);
         add(footer, BorderLayout.SOUTH);
     }

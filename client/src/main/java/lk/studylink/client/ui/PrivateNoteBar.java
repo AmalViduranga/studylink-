@@ -85,15 +85,15 @@ final class PrivateNoteBar extends JPanel {
         this.panel = Objects.requireNonNull(panel, "panel must not be null");
 
         setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Private Note to the Host (TLS 1.3 — M4)"),
+                BorderFactory.createTitledBorder("Private message"),
                 BorderFactory.createEmptyBorder(2, 8, 4, 8)));
         openButton.getAccessibleContext().setAccessibleName("Write a private note to the host");
         openButton.setEnabled(false);
         openButton.addActionListener(e -> openDialog());
-        JLabel hint = new JLabel("Only the host can read private notes. They are never shown in the room chat.");
+        JLabel hint = new JLabel("Only the host can read this note.");
         hint.setForeground(new Color(80, 90, 105));
-        add(openButton, BorderLayout.WEST);
-        add(hint, BorderLayout.CENTER);
+        add(openButton, BorderLayout.LINE_START);
+        add(hint, BorderLayout.SOUTH);
     }
 
     /** Applies the current room state if it changed. Call on the EDT. */
