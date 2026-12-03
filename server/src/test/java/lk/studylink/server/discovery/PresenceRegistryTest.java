@@ -9,6 +9,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import lk.studylink.server.rooms.RoomSessionRegistry;
+import lk.studylink.shared.config.StudyLinkConfig;
 import lk.studylink.shared.model.BindingInvalidationListener;
 import lk.studylink.shared.model.MembershipView;
 import lk.studylink.shared.model.PresenceEntry;
@@ -86,6 +88,75 @@ class PresenceRegistryTest {
 
         assertTrue(registry.recordHeartbeat(rev2, 1L).isPresent());
         assertEquals(List.of(new PresenceEntry("Amal")), registry.listRoomPresence("revision"));
+    }
+
+    @Test
+    void delayedStaleHeartbeatAfterRoomSwitchDoesNotEvictCurrentRoomPresence() throws Exception {
+        AtomicLong fakeClockNanos = new AtomicLong(1_000_000_000L);
+        RoomSessionRegistry roomRegistry = new RoomSessionRegistry(StudyLinkConfig.srsDefaults());
+        PresenceRegistry presence = new PresenceRegistry(
+                roomRegistry,
+                roomRegistry::findSession,
+                10_000L,
+                fakeClockNanos::get
+        );
+        roomRegistry.addInvalidationListener(presence::evictBinding);
+
+        SessionInfo amal = roomRegistry.registerSession("Amal");
+        SessionInfo priya = roomRegistry.registerSession("Priya");
+
+        // 1. Amal joins netprog and establishes presence; Priya is in revision
+        RoomBinding amalNetprog = roomRegistry.joinRoom(amal.sessionId(), "netprog");
+        RoomBinding priyaRevision = roomRegistry.joinRoom(priya.sessionId(), "revision");
+        assertTrue(presence.recordHeartbeat(amalNetprog, 1L).isPresent());
+        assertTrue(presence.recordHeartbeat(priyaRevision, 1L).isPresent());
+
+        // 2. Amal switches to revision and establishes presence in revision
+        RoomBinding amalRevision = roomRegistry.joinRoom(amal.sessionId(), "revision");
+        Optional<List<PresenceEntry>> amalRevRoster = presence.recordHeartbeat(amalRevision, 2L);
+        assertTrue(amalRevRoster.isPresent());
+        assertEquals(
+                List.of(new PresenceEntry("Amal"), new PresenceEntry("Priya")),
+                amalRevRoster.get()
+        );
+
+        // Observer Priya in revision sees Amal
+        Optional<List<PresenceEntry>> priyaRosterBefore = presence.recordHeartbeat(priyaRevision, 2L);
+        assertTrue(priyaRosterBefore.isPresent());
+        assertEquals(
+                List.of(new PresenceEntry("Amal"), new PresenceEntry("Priya")),
+                priyaRosterBefore.get()
+        );
+
+        // 3. Delayed UDP heartbeat from Amal's old netprog binding arrives -> must be ignored
+        assertTrue(presence.recordHeartbeat(amalNetprog, 3L).isEmpty());
+
+        // 4. Immediately, before any further valid heartbeat from Amal, observer still sees Amal in revision
+        //    and Amal is absent from netprog
+        Optional<List<PresenceEntry>> priyaRosterAfter = presence.recordHeartbeat(priyaRevision, 3L);
+        assertTrue(priyaRosterAfter.isPresent());
+        assertEquals(
+                List.of(new PresenceEntry("Amal"), new PresenceEntry("Priya")),
+                priyaRosterAfter.get()
+        );
+        assertEquals(
+                List.of(new PresenceEntry("Amal"), new PresenceEntry("Priya")),
+                presence.listRoomPresence("revision")
+        );
+        assertTrue(presence.listRoomPresence("netprog").isEmpty());
+
+        // 5. A late invalidation callback for the old binding also cannot remove the newer lease
+        presence.evictBinding(amalNetprog);
+        assertEquals(
+                List.of(new PresenceEntry("Amal"), new PresenceEntry("Priya")),
+                presence.listRoomPresence("revision")
+        );
+
+        // 6. Leaving or closing the session still cleans up the active revision lease immediately
+        roomRegistry.leaveRoom(amal.sessionId());
+        assertEquals(List.of(new PresenceEntry("Priya")), presence.listRoomPresence("revision"));
+        roomRegistry.closeSession(priya.sessionId());
+        assertTrue(presence.listRoomPresence("revision").isEmpty());
     }
 
     /**

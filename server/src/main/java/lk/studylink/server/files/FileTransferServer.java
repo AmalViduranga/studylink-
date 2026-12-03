@@ -289,6 +289,18 @@ public final class FileTransferServer implements AutoCloseable {
         return openSockets.size();
     }
 
+    /** Number of worker threads currently executing a file-transfer connection. */
+    public int activeWorkerCount() {
+        ThreadPoolExecutor pool = workers;
+        return pool == null ? 0 : pool.getActiveCount();
+    }
+
+    /** Number of accepted connections currently waiting in the bounded worker queue. */
+    public int queuedConnectionCount() {
+        ThreadPoolExecutor pool = workers;
+        return pool == null ? 0 : pool.getQueue().size();
+    }
+
     /**
      * Stops the service (plan D8). Idempotent; later callers wait boundedly for the first close.
      * <ol>
@@ -961,16 +973,6 @@ public final class FileTransferServer implements AutoCloseable {
             // A failing sweep must never cancel the periodic task.
             LOGGER.log(System.Logger.Level.WARNING, "Download watchdog sweep failed", e);
         }
-    }
-
-    int activeWorkerCount() {
-        ThreadPoolExecutor pool = workers;
-        return pool == null ? 0 : pool.getActiveCount();
-    }
-
-    int queuedConnectionCount() {
-        ThreadPoolExecutor pool = workers;
-        return pool == null ? 0 : pool.getQueue().size();
     }
 
     int busyQueueSize() {

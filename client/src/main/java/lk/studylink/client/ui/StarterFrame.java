@@ -12,10 +12,14 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -29,6 +33,8 @@ import javax.swing.JTable;
 import javax.swing.SwingConstants;
 import javax.swing.Timer;
 import javax.swing.table.DefaultTableModel;
+import lk.studylink.client.notes.ClientTlsContexts;
+import lk.studylink.client.notes.PrivateNoteException;
 import lk.studylink.client.rooms.AdvertisedServicePorts;
 import lk.studylink.client.rooms.RoomClient;
 import lk.studylink.shared.config.StudyLinkConfig;
@@ -57,6 +63,7 @@ public final class StarterFrame extends JFrame {
     private final SharedFilesPanel sharedFilesPanel;
     private final SharedFilesRoomSync sharedFilesSync;
     private final PrivateNoteBar privateNoteBar;
+    private final JTable featureTable;
     private final JTabbedPane tabs;
     private final Timer presenceSyncTimer;
     private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
@@ -67,7 +74,8 @@ public final class StarterFrame extends JFrame {
                 config,
                 configSource,
                 new RoomClient(Objects.requireNonNull(config, "config must not be null")),
-                new ChatPanel(config)
+                new ChatPanel(config),
+                System::getenv
         );
     }
 
@@ -76,7 +84,8 @@ public final class StarterFrame extends JFrame {
                 config,
                 configSource,
                 roomClient,
-                new ChatPanel(Objects.requireNonNull(config, "config must not be null"))
+                new ChatPanel(Objects.requireNonNull(config, "config must not be null")),
+                System::getenv
         );
     }
 
@@ -86,20 +95,31 @@ public final class StarterFrame extends JFrame {
             RoomClient roomClient,
             ChatPanel chatPanel
     ) {
+        this(config, configSource, roomClient, chatPanel, System::getenv);
+    }
+
+    StarterFrame(
+            StudyLinkConfig config,
+            String configSource,
+            RoomClient roomClient,
+            ChatPanel chatPanel,
+            Function<String, String> env
+    ) {
         Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(configSource, "configSource must not be null");
         Objects.requireNonNull(roomClient, "roomClient must not be null");
         Objects.requireNonNull(chatPanel, "chatPanel must not be null");
+        Objects.requireNonNull(env, "env must not be null");
 
         Properties uiProps = loadUiProperties();
         String title = uiProps.getProperty("app.title", "StudyLink Desktop Client");
         String subtitle = uiProps.getProperty(
                 "app.subtitle",
-                "Classroom LAN Study Collaboration — Room Control & Live Room Chat Workspace (Java 21 + FlatLaf Light)"
+                "Classroom LAN Study Collaboration — Rooms, Discovery, Chat, Shared Files & Private Notes (Java 21 + FlatLaf Light)"
         );
         String statusBanner = uiProps.getProperty(
                 "app.status.banner",
-                "TCP Room Control (M1) and Java NIO Live Room Chat (M5) are active. Closing this window disconnects any active session."
+                "StudyLink M1–M5 client features are integrated. Closing this window disconnects any active session."
         );
         int width = parseDimension(uiProps.getProperty("window.width"), 980);
         int height = parseDimension(uiProps.getProperty("window.height"), 740);
@@ -196,10 +216,11 @@ public final class StarterFrame extends JFrame {
         workspaceSplit.setContinuousLayout(true);
         workspaceSplit.setBorder(BorderFactory.createEmptyBorder());
 
+        this.featureTable = buildFeatureTable(config, env);
         this.tabs = new JTabbedPane();
         tabs.addTab("Room Session, Discovery & Live Chat (M1 + M2 + M5)", workspaceSplit);
         tabs.addTab("Shared Files", sharedFilesPanel);
-        tabs.addTab("Configuration & Service Endpoints", buildOverviewTab(config, configSource));
+        tabs.addTab("Configuration & Service Endpoints", buildOverviewTab(config, configSource, featureTable));
         root.add(tabs, BorderLayout.CENTER);
 
         // Footer panel with status and close button
@@ -260,6 +281,11 @@ public final class StarterFrame extends JFrame {
         return privateNoteBar;
     }
 
+    /** Package-private: feature overview table shown in the Configuration & Service Endpoints tab. */
+    JTable featureTable() {
+        return featureTable;
+    }
+
     /** Package-private: titles of the window's tabs, in order. */
     java.util.List<String> tabTitles() {
         java.util.List<String> titles = new java.util.ArrayList<>();
@@ -275,6 +301,17 @@ public final class StarterFrame extends JFrame {
         super.dispose();
     }
 
+    static Optional<Endpoint> resolvePresenceEndpoint(RoomClient roomClient, StudyLinkConfig config) {
+        Objects.requireNonNull(roomClient, "roomClient must not be null");
+        Objects.requireNonNull(config, "config must not be null");
+        return roomClient.remoteEndpoint().map(control -> {
+            int udpPort = roomClient.advertisedPorts()
+                    .map(AdvertisedServicePorts::discoveryUdp)
+                    .orElse(config.discoveryPort());
+            return new Endpoint(control.getHostString(), udpPort);
+        });
+    }
+
     private void syncPresenceWithRoomState(StudyLinkConfig config, RoomClient roomClient) {
         if (cleanedUp.get()) {
             return;
@@ -285,17 +322,21 @@ public final class StarterFrame extends JFrame {
         if (Objects.equals(lastObservedBinding, current)) {
             return;
         }
-        lastObservedBinding = current;
         if (current == null) {
+            lastObservedBinding = null;
             presenceRosterPanel.detachRoom();
             return;
         }
-        String host = roomLifecyclePanel.hostField().getText();
-        String effectiveHost = (host != null && !host.trim().isEmpty()) ? host.trim() : config.serverHost();
-        int udpPort = roomClient.advertisedPorts()
-                .map(AdvertisedServicePorts::discoveryUdp)
-                .orElse(config.discoveryPort());
-        presenceRosterPanel.attachRoom(new Endpoint(effectiveHost, udpPort), current);
+        Optional<Endpoint> presenceEndpoint = resolvePresenceEndpoint(roomClient, config);
+        if (presenceEndpoint.isEmpty()) {
+            if (lastObservedBinding != null) {
+                lastObservedBinding = null;
+                presenceRosterPanel.detachRoom();
+            }
+            return;
+        }
+        lastObservedBinding = current;
+        presenceRosterPanel.attachRoom(presenceEndpoint.get(), current);
     }
 
     private void cleanupRoomResources() {
@@ -325,14 +366,13 @@ public final class StarterFrame extends JFrame {
         }
     }
 
-    private static JPanel buildOverviewTab(StudyLinkConfig config, String configSource) {
+    private static JPanel buildOverviewTab(StudyLinkConfig config, String configSource, JTable featureTable) {
         JPanel centerPanel = new JPanel(new BorderLayout(10, 10));
         centerPanel.setBorder(BorderFactory.createEmptyBorder(8, 8, 8, 8));
 
         JPanel summaryPanel = buildSummaryPanel(config, configSource);
         centerPanel.add(summaryPanel, BorderLayout.NORTH);
 
-        JTable featureTable = buildFeatureTable(config);
         JScrollPane tableScroll = new JScrollPane(featureTable);
         tableScroll.setBorder(BorderFactory.createTitledBorder("Feature Modules & Server Endpoints (SRS Baseline)"));
         centerPanel.add(tableScroll, BorderLayout.CENTER);
@@ -356,6 +396,9 @@ public final class StarterFrame extends JFrame {
         panel.add(new JLabel("Target Host & Server ID:"));
         panel.add(new JLabel(config.serverHost() + " [" + config.serverId() + "]"));
 
+        panel.add(new JLabel("Discovery Interface:"));
+        panel.add(new JLabel(config.networkInterface()));
+
         panel.add(new JLabel("Predefined Study Rooms:"));
         panel.add(new JLabel(roomsText));
 
@@ -368,7 +411,7 @@ public final class StarterFrame extends JFrame {
         return panel;
     }
 
-    private static JTable buildFeatureTable(StudyLinkConfig config) {
+    private static JTable buildFeatureTable(StudyLinkConfig config, Function<String, String> env) {
         String[] columns = {"Owner", "Package", "Port", "Transport / API", "Responsibility", "Status"};
         List<FeatureServiceSpec> services = FeatureServiceSpec.plannedServices(config);
         DefaultTableModel model = new DefaultTableModel(columns, 0) {
@@ -379,19 +422,13 @@ public final class StarterFrame extends JFrame {
         };
 
         for (FeatureServiceSpec spec : services) {
-            String status = switch (spec.ownerCode()) {
-                case "M1" -> "Active (RoomClient + Swing Room Workspace)";
-                case "M2" -> "Active (DiscoveryClient + PresenceClient + UDP Server)";
-                case "M5" -> "Active (ChatClient + Swing Live Room Chat)";
-                default -> spec.status();
-            };
             model.addRow(new Object[]{
                     spec.ownerCode(),
                     spec.featureName(),
                     spec.port(),
                     spec.transport(),
                     spec.summary(),
-                    status
+                    featureStatusText(spec, config, env)
             });
         }
 
@@ -402,9 +439,43 @@ public final class StarterFrame extends JFrame {
         table.getColumnModel().getColumn(1).setPreferredWidth(85);
         table.getColumnModel().getColumn(2).setPreferredWidth(65);
         table.getColumnModel().getColumn(3).setPreferredWidth(210);
-        table.getColumnModel().getColumn(4).setPreferredWidth(280);
-        table.getColumnModel().getColumn(5).setPreferredWidth(185);
+        table.getColumnModel().getColumn(4).setPreferredWidth(260);
+        table.getColumnModel().getColumn(5).setPreferredWidth(300);
         return table;
+    }
+
+    static String featureStatusText(
+            FeatureServiceSpec spec,
+            StudyLinkConfig config,
+            Function<String, String> env
+    ) {
+        return switch (spec.ownerCode()) {
+            case "M1" -> "Implemented (RoomClient + Swing Room Workspace)";
+            case "M2" -> "Implemented (DiscoveryClient + PresenceClient)";
+            case "M3" -> "Implemented (FileClient + Shared Files tab)";
+            case "M4" -> describePrivateNotesStatus(config, env);
+            case "M5" -> "Implemented (ChatClient + Swing Live Room Chat)";
+            default -> spec.status();
+        };
+    }
+
+    static String describePrivateNotesStatus(StudyLinkConfig config, Function<String, String> env) {
+        Objects.requireNonNull(config, "config must not be null");
+        Objects.requireNonNull(env, "env must not be null");
+        Path trustStore = ClientTlsContexts.resolveStorePath(config.tlsClientTrustStore());
+        if (!Files.isRegularFile(trustStore)) {
+            return "Implemented (TLS 1.3 client truststore missing; host listener checked on send)";
+        }
+        String password = env.apply(ClientTlsContexts.TRUSTSTORE_PASSWORD_ENV);
+        if (password == null || password.isBlank()) {
+            return "Implemented (TLS 1.3 client password unset; host listener checked on send)";
+        }
+        try {
+            ClientTlsContexts.fromConfig(config, env);
+            return "Implemented (TLS 1.3 truststore ready; host listener verified on send)";
+        } catch (PrivateNoteException e) {
+            return "Implemented (TLS 1.3 client truststore invalid; host listener checked on send)";
+        }
     }
 
     private static Properties loadUiProperties() {

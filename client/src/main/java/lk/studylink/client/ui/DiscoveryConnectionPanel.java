@@ -18,6 +18,7 @@ import java.net.SocketException;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -53,7 +54,9 @@ public final class DiscoveryConnectionPanel extends JPanel {
 
     private static final Color SUBTLE_COLOR = new Color(85, 95, 110);
     private static final Color OK_COLOR = new Color(22, 115, 58);
+    private static final Color WARN_COLOR = new Color(165, 95, 10);
     private static final Color ERROR_COLOR = new Color(180, 38, 38);
+    static final String DEFAULT_BROADCAST_LABEL = "All / Default Broadcast (255.255.255.255)";
 
     private final DiscoveryClient discoveryClient;
     private final Consumer<Endpoint> onEndpointSelected;
@@ -89,7 +92,17 @@ public final class DiscoveryConnectionPanel extends JPanel {
             DiscoveryClient discoveryClient,
             Consumer<Endpoint> onEndpointSelected
     ) {
+        this(config, discoveryClient, onEndpointSelected, discoverSystemInterfaces());
+    }
+
+    DiscoveryConnectionPanel(
+            StudyLinkConfig config,
+            DiscoveryClient discoveryClient,
+            Consumer<Endpoint> onEndpointSelected,
+            List<InterfaceOption> availableInterfaces
+    ) {
         Objects.requireNonNull(config, "config must not be null");
+        Objects.requireNonNull(availableInterfaces, "availableInterfaces must not be null");
         this.discoveryClient = Objects.requireNonNull(discoveryClient, "discoveryClient must not be null");
         this.onEndpointSelected = Objects.requireNonNull(onEndpointSelected, "onEndpointSelected must not be null");
         this.workerExecutor = Executors.newSingleThreadExecutor(runnable -> {
@@ -102,7 +115,7 @@ public final class DiscoveryConnectionPanel extends JPanel {
         manualPortField.setText(Integer.toString(config.roomsPort()));
 
         initializeLayout();
-        populateNetworkInterfaces();
+        populateNetworkInterfaces(config.networkInterface(), availableInterfaces);
         bindActions();
     }
 
@@ -236,6 +249,20 @@ public final class DiscoveryConnectionPanel extends JPanel {
         return statusLabel.getText();
     }
 
+    JComboBox<InterfaceOption> interfaceCombo() {
+        return interfaceCombo;
+    }
+
+    String selectedInterfaceLabel() {
+        InterfaceOption selected = (InterfaceOption) interfaceCombo.getSelectedItem();
+        return selected != null ? selected.label() : "";
+    }
+
+    NetworkInterface selectedNetworkInterface() {
+        InterfaceOption selected = (InterfaceOption) interfaceCombo.getSelectedItem();
+        return selected != null ? selected.networkInterface() : null;
+    }
+
     private void initializeLayout() {
         setLayout(new BorderLayout(8, 8));
         setBorder(BorderFactory.createCompoundBorder(
@@ -358,9 +385,80 @@ public final class DiscoveryConnectionPanel extends JPanel {
         onEndpointSelected.accept(selected);
     }
 
-    private void populateNetworkInterfaces() {
+    private void populateNetworkInterfaces(
+            String configuredInterface,
+            List<InterfaceOption> availableInterfaces
+    ) {
         DefaultComboBoxModel<InterfaceOption> model = new DefaultComboBoxModel<>();
-        model.addElement(new InterfaceOption("All / Default Broadcast (255.255.255.255)", null));
+        InterfaceOption defaultOption = new InterfaceOption(
+                DEFAULT_BROADCAST_LABEL,
+                null,
+                "default",
+                DEFAULT_BROADCAST_LABEL,
+                false,
+                List.of()
+        );
+        model.addElement(defaultOption);
+        for (InterfaceOption option : availableInterfaces) {
+            model.addElement(option);
+        }
+        interfaceCombo.setModel(model);
+
+        String requested = (configuredInterface == null) ? "" : configuredInterface.trim();
+        String lower = requested.toLowerCase(Locale.ROOT);
+        if (lower.isEmpty() || "all".equals(lower) || "default".equals(lower)
+                || "any".equals(lower) || "*".equals(lower)) {
+            interfaceCombo.setSelectedIndex(0);
+            return;
+        }
+
+        InterfaceOption matched = findMatchingInterface(requested, lower, availableInterfaces);
+        if (matched != null) {
+            interfaceCombo.setSelectedItem(matched);
+        } else {
+            interfaceCombo.setSelectedIndex(0);
+            statusLabel.setText(
+                    "Configured interface '" + requested + "' unavailable; using " + DEFAULT_BROADCAST_LABEL + "."
+            );
+            statusLabel.setForeground(WARN_COLOR);
+        }
+    }
+
+    private static InterfaceOption findMatchingInterface(
+            String requested,
+            String requestedLower,
+            List<InterfaceOption> options
+    ) {
+        if ("loopback".equals(requestedLower)) {
+            for (InterfaceOption option : options) {
+                if (option.loopback()) {
+                    return option;
+                }
+            }
+            return null;
+        }
+        for (InterfaceOption option : options) {
+            if (option.systemName() != null && option.systemName().equalsIgnoreCase(requested)) {
+                return option;
+            }
+        }
+        for (InterfaceOption option : options) {
+            if (option.displayName() != null && option.displayName().equalsIgnoreCase(requested)) {
+                return option;
+            }
+        }
+        for (InterfaceOption option : options) {
+            for (String ip : option.ipv4Addresses()) {
+                if (ip.equalsIgnoreCase(requested)) {
+                    return option;
+                }
+            }
+        }
+        return null;
+    }
+
+    static List<InterfaceOption> discoverSystemInterfaces() {
+        List<InterfaceOption> result = new ArrayList<>();
         try {
             Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
             while (interfaces != null && interfaces.hasMoreElements()) {
@@ -377,16 +475,25 @@ public final class DiscoveryConnectionPanel extends JPanel {
                     }
                 }
                 if (!ipv4s.isEmpty()) {
-                    model.addElement(new InterfaceOption(
-                            nif.getDisplayName() + " (" + String.join(", ", ipv4s) + ")",
-                            nif
+                    String sysName = nif.getName();
+                    String dispName = nif.getDisplayName();
+                    String label = (sysName != null && !sysName.isBlank() && !sysName.equals(dispName))
+                            ? dispName + " [" + sysName + "] (" + String.join(", ", ipv4s) + ")"
+                            : dispName + " (" + String.join(", ", ipv4s) + ")";
+                    result.add(new InterfaceOption(
+                            label,
+                            nif,
+                            sysName,
+                            dispName,
+                            nif.isLoopback(),
+                            List.copyOf(ipv4s)
                     ));
                 }
             }
         } catch (SocketException ignored) {
             // Keep default broadcast option available
         }
-        interfaceCombo.setModel(model);
+        return List.copyOf(result);
     }
 
     private static void runOnEdt(Runnable action) {
@@ -397,7 +504,14 @@ public final class DiscoveryConnectionPanel extends JPanel {
         }
     }
 
-    private record InterfaceOption(String label, NetworkInterface networkInterface) {
+    record InterfaceOption(
+            String label,
+            NetworkInterface networkInterface,
+            String systemName,
+            String displayName,
+            boolean loopback,
+            List<String> ipv4Addresses
+    ) {
         @Override
         public String toString() {
             return label;

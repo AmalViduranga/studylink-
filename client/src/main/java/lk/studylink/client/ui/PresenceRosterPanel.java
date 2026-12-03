@@ -148,6 +148,11 @@ public final class PresenceRosterPanel extends JPanel {
         return paused;
     }
 
+    /** Package-private: the UDP endpoint presence is currently attached to, or {@code null}. */
+    Endpoint activeEndpoint() {
+        return activeEndpoint;
+    }
+
     private void startPresenceForCurrentBinding(boolean clearExistingMembers) {
         Endpoint endpoint = this.activeEndpoint;
         RoomBinding binding = this.activeBinding;

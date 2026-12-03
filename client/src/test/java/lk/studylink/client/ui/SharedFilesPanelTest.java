@@ -297,13 +297,32 @@ class SharedFilesPanelTest {
         RoomBinding amal = join("Amal", "netprog");
         panel.attachRoom(realClient(amal), amal);
         await(panel.refresh());
+        waitUntil(() -> server.openConnectionCount() == 0
+                && server.activeWorkerCount() == 0
+                && server.queuedConnectionCount() == 0,
+                "initial refresh connections closed before saturating the server");
         List<Socket> held = new ArrayList<>();
         try {
-            for (int i = 0; i < 12; i++) {
+            // Fill all 4 worker threads first so already-created idle workers drain their tasks before queuing 8 more.
+            for (int i = 0; i < config.fileWorkerThreads(); i++) {
                 Socket s = new Socket();
                 s.connect(new InetSocketAddress("127.0.0.1", server.boundPort()), 2_000);
                 held.add(s);
             }
+            waitUntil(() -> server.activeWorkerCount() == config.fileWorkerThreads()
+                    && server.queuedConnectionCount() == 0,
+                    "all 4 worker threads occupied by silent connections");
+
+            // Now fill all 8 bounded queue slots deterministically.
+            for (int i = 0; i < config.fileQueueCapacity(); i++) {
+                Socket s = new Socket();
+                s.connect(new InetSocketAddress("127.0.0.1", server.boundPort()), 2_000);
+                held.add(s);
+            }
+            waitUntil(() -> server.activeWorkerCount() == config.fileWorkerThreads()
+                    && server.queuedConnectionCount() == config.fileQueueCapacity(),
+                    "4 workers active and 8 connections queued");
+
             await(panel.refresh());
             assertEquals("The file service is busy right now. Please try again in a moment.", onEdt(panel::statusText));
             assertTrue(onEdt(() -> panel.refreshButton().isEnabled()), "the user can try again");
@@ -312,6 +331,13 @@ class SharedFilesPanelTest {
                 s.close();
             }
         }
+        waitUntil(() -> server.openConnectionCount() == 0
+                && server.activeWorkerCount() == 0
+                && server.queuedConnectionCount() == 0,
+                "held sockets released after saturation");
+        await(panel.refresh());
+        assertEquals("No files have been shared in this room yet.", onEdt(panel::statusText));
+        assertTrue(onEdt(() -> panel.refreshButton().isEnabled()));
     }
 
     @Test
