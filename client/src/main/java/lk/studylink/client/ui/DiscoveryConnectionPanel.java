@@ -266,7 +266,7 @@ public final class DiscoveryConnectionPanel extends JPanel {
     private void initializeLayout() {
         setLayout(new BorderLayout(8, 8));
         setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Server Discovery & Manual Fallback (UDP 45400 — M2)"),
+                BorderFactory.createTitledBorder("Find a classroom server"),
                 BorderFactory.createEmptyBorder(6, 8, 6, 8)
         ));
 

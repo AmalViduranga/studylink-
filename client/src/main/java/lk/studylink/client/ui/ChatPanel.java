@@ -445,8 +445,8 @@ public final class ChatPanel extends JPanel {
         JPanel headerPanel = new JPanel(new BorderLayout(8, 4));
         roomTitleLabel.setFont(roomTitleLabel.getFont().deriveFont(Font.BOLD, 15f));
         statusLabel.setForeground(SUBTLE_TEXT_COLOR);
-        headerPanel.add(roomTitleLabel, BorderLayout.WEST);
-        headerPanel.add(statusLabel, BorderLayout.EAST);
+        headerPanel.add(roomTitleLabel, BorderLayout.NORTH);
+        headerPanel.add(statusLabel, BorderLayout.SOUTH);
         add(headerPanel, BorderLayout.NORTH);
 
         // Center: scrollable read-only chat transcript

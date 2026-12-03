@@ -4,7 +4,7 @@ import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Dimension;
-import java.awt.FlowLayout;
+import java.awt.GridLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
@@ -80,10 +80,11 @@ public final class RoomLifecyclePanel extends JPanel {
 
     private final DefaultListModel<RoomDefinition> roomListModel = new DefaultListModel<>();
     private final JList<RoomDefinition> roomList = new JList<>(roomListModel);
-    private final JButton joinSwitchButton = new JButton("Join / Switch Room");
-    private final JButton leaveButton = new JButton("Leave Room");
-    private final JButton refreshRoomsButton = new JButton("Refresh Rooms");
+    private final JButton joinSwitchButton = new JButton("Join / switch");
+    private final JButton leaveButton = new JButton("Leave");
+    private final JButton refreshRoomsButton = new JButton("Refresh");
 
+    private final JLabel sessionHeading = new JLabel("Disconnected");
     private final JLabel connectionStateLabel = new JLabel("Disconnected");
     private final JLabel sessionSummaryLabel = new JLabel("None");
     private final JLabel activeRoomLabel = new JLabel("None (outside all rooms)");
@@ -324,7 +325,7 @@ public final class RoomLifecyclePanel extends JPanel {
             recordUiUpdateThread();
             RoomDefinition selected = roomList.getSelectedValue();
             if (selected == null) {
-                setStatusBannerOnEdt("Select a study room from the list before clicking Join / Switch Room.", ERROR_COLOR);
+                setStatusBannerOnEdt("Select a room, then choose Join / switch.", ERROR_COLOR);
                 result.complete(Optional.ofNullable(visibleBinding));
                 return;
             }
@@ -626,12 +627,12 @@ public final class RoomLifecyclePanel extends JPanel {
 
     private void initializeLayout() {
         setLayout(new BorderLayout(12, 12));
-        setBorder(BorderFactory.createEmptyBorder(12, 12, 12, 12));
+        setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
 
-        // 1. Top Panel: Server Endpoint & Display Name Connection Bar
+        // Connection form
         JPanel connectionPanel = new JPanel(new GridBagLayout());
         connectionPanel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("1. Host Connection & Student Display Name (TCP Room Control)"),
+                BorderFactory.createTitledBorder("Connection"),
                 BorderFactory.createEmptyBorder(8, 8, 8, 8)
         ));
 
@@ -647,57 +648,50 @@ public final class RoomLifecyclePanel extends JPanel {
         );
         displayNameField.getAccessibleContext().setAccessibleName("Student display name");
 
+        connectButton.setMnemonic(java.awt.event.KeyEvent.VK_C);
         connectButton.getAccessibleContext().setAccessibleName("Connect to server");
         disconnectButton.getAccessibleContext().setAccessibleName("Disconnect from server");
 
         GridBagConstraints gbc = new GridBagConstraints();
-        gbc.insets = new Insets(4, 6, 4, 6);
-        gbc.anchor = GridBagConstraints.WEST;
-
+        gbc.insets = new Insets(3, 3, 3, 3);
+        gbc.fill = GridBagConstraints.HORIZONTAL;
+        gbc.anchor = GridBagConstraints.LINE_START;
         gbc.gridx = 0;
         gbc.gridy = 0;
-        connectionPanel.add(new JLabel("Server Host:"), gbc);
-
+        gbc.weightx = 1;
+        connectionPanel.add(fieldLabel("Server host", hostField), gbc);
         gbc.gridx = 1;
-        gbc.fill = GridBagConstraints.HORIZONTAL;
-        gbc.weightx = 0.35;
+        gbc.weightx = 0;
+        connectionPanel.add(fieldLabel("Port", portField), gbc);
+        gbc.gridy++;
+        gbc.gridx = 0;
+        gbc.weightx = 1;
+        hostField.setColumns(10);
         connectionPanel.add(hostField, gbc);
-
-        gbc.gridx = 2;
-        gbc.fill = GridBagConstraints.NONE;
-        gbc.weightx = 0.0;
-        connectionPanel.add(new JLabel("Control Port:"), gbc);
-
-        gbc.gridx = 3;
+        gbc.gridx = 1;
+        gbc.weightx = 0;
+        portField.setColumns(6);
+        portField.setMinimumSize(portField.getPreferredSize());
         connectionPanel.add(portField, gbc);
-
-        gbc.gridx = 4;
-        connectionPanel.add(new JLabel("Display Name:"), gbc);
-
-        gbc.gridx = 5;
-        gbc.fill = GridBagConstraints.HORIZONTAL;
-        gbc.weightx = 0.45;
+        gbc.gridx = 0;
+        gbc.gridwidth = 2;
+        gbc.weightx = 1;
+        gbc.gridy++;
+        connectionPanel.add(fieldLabel("Display name", displayNameField), gbc);
+        gbc.gridy++;
         connectionPanel.add(displayNameField, gbc);
-
-        gbc.gridx = 6;
-        gbc.fill = GridBagConstraints.NONE;
-        gbc.weightx = 0.0;
-        connectionPanel.add(connectButton, gbc);
-
-        gbc.gridx = 7;
-        connectionPanel.add(disconnectButton, gbc);
-
+        gbc.gridy++;
+        JPanel sessionButtons = new JPanel(new GridLayout(1, 2, 6, 0));
+        sessionButtons.add(connectButton);
+        sessionButtons.add(disconnectButton);
+        connectionPanel.add(sessionButtons, gbc);
         add(connectionPanel, BorderLayout.NORTH);
 
-        // 2. Center Split: Left = Server Room Catalogue & Actions, Right = Live Session & Room Binding State
-        JPanel centerPanel = new JPanel(new BorderLayout(12, 12));
-
-        JPanel roomsPanel = new JPanel(new BorderLayout(8, 8));
+        JPanel roomsPanel = new JPanel(new BorderLayout(6, 6));
         roomsPanel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("2. Server Study Rooms (Fetched via LIST_ROOMS)"),
-                BorderFactory.createEmptyBorder(8, 8, 8, 8)
+                BorderFactory.createTitledBorder("Study rooms"),
+                BorderFactory.createEmptyBorder(6, 6, 6, 6)
         ));
-
         roomList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         roomList.setVisibleRowCount(5);
         roomList.getAccessibleContext().setAccessibleName("Available study rooms");
@@ -719,10 +713,11 @@ public final class RoomLifecyclePanel extends JPanel {
         });
 
         JScrollPane roomScroll = new JScrollPane(roomList);
-        roomScroll.setPreferredSize(new Dimension(340, 160));
+        roomScroll.setPreferredSize(new Dimension(230, 100));
         roomsPanel.add(roomScroll, BorderLayout.CENTER);
 
-        JPanel roomButtons = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        JPanel roomButtons = new JPanel(new GridLayout(0, 1, 0, 4));
+        joinSwitchButton.setMnemonic(java.awt.event.KeyEvent.VK_J);
         joinSwitchButton.getAccessibleContext().setAccessibleName("Join or switch to selected study room");
         leaveButton.getAccessibleContext().setAccessibleName("Leave current study room");
         refreshRoomsButton.getAccessibleContext().setAccessibleName("Refresh study room list");
@@ -731,14 +726,31 @@ public final class RoomLifecyclePanel extends JPanel {
         roomButtons.add(refreshRoomsButton);
         roomsPanel.add(roomButtons, BorderLayout.SOUTH);
 
-        centerPanel.add(roomsPanel, BorderLayout.CENTER);
+        add(roomsPanel, BorderLayout.CENTER);
+        add(statusBannerLabel, BorderLayout.SOUTH);
+    }
 
+    private static JLabel fieldLabel(String text, JTextField field) {
+        JLabel label = new JLabel(text);
+        label.setLabelFor(field);
+        return label;
+    }
+
+    JLabel sessionHeading() {
+        return sessionHeading;
+    }
+
+    JLabel roomFeedback() {
+        return statusBannerLabel;
+    }
+
+    JPanel sessionDetails() {
         JPanel statePanel = new JPanel(new GridBagLayout());
         statePanel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("3. Active Session & Room Membership State"),
+                BorderFactory.createTitledBorder("Session details"),
                 BorderFactory.createEmptyBorder(8, 10, 8, 10)
         ));
-        statePanel.setPreferredSize(new Dimension(380, 160));
+
 
         connectionStateLabel.setFont(connectionStateLabel.getFont().deriveFont(Font.BOLD));
         connectionStateLabel.setForeground(SUBTLE_COLOR);
@@ -750,18 +762,7 @@ public final class RoomLifecyclePanel extends JPanel {
         addStateRow(statePanel, 2, "Active Study Room:", activeRoomLabel);
         addStateRow(statePanel, 3, "Advertised Ports:", servicePortsLabel);
 
-        centerPanel.add(statePanel, BorderLayout.EAST);
-        add(centerPanel, BorderLayout.CENTER);
-
-        // 3. Bottom Status Banner
-        JPanel bannerPanel = new JPanel(new BorderLayout(8, 4));
-        bannerPanel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Room Control Status"),
-                BorderFactory.createEmptyBorder(6, 8, 6, 8)
-        ));
-        statusBannerLabel.setForeground(SUBTLE_COLOR);
-        bannerPanel.add(statusBannerLabel, BorderLayout.CENTER);
-        add(bannerPanel, BorderLayout.SOUTH);
+        return statePanel;
     }
 
     private static void addStateRow(JPanel panel, int row, String title, JLabel valueLabel) {
@@ -964,6 +965,12 @@ public final class RoomLifecyclePanel extends JPanel {
     }
 
     private void updateControlStatesOnEdt() {
+        if (connectedInUi && visibleSession != null) {
+            String room = visibleBinding == null ? "Choose a room" : resolveRoomDefinition(visibleBinding.roomId()).displayName();
+            sessionHeading.setText("Connected as " + visibleSession.displayName() + "  ·  " + room);
+        } else {
+            sessionHeading.setText(connectionStateLabel.getText());
+        }
         boolean idle = !operationInFlight && !disposed.get();
         hostField.setEnabled(idle && !connectedInUi);
         portField.setEnabled(idle && !connectedInUi);
@@ -999,6 +1006,7 @@ public final class RoomLifecyclePanel extends JPanel {
 
     private void setStatusBannerOnEdt(String text, Color color) {
         statusBannerLabel.setText(text);
+        statusBannerLabel.setToolTipText(text);
         statusBannerLabel.setForeground(color);
     }
 

@@ -2,6 +2,9 @@ package lk.studylink.client.ui;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.GraphicsEnvironment;
+import java.awt.Rectangle;
+import java.awt.event.KeyEvent;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -29,7 +32,6 @@ import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
-import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.SwingConstants;
@@ -58,8 +60,8 @@ import lk.studylink.shared.model.RoomBinding;
 public final class StarterFrame extends JFrame {
 
     private static final String UI_RESOURCE_PATH = "/studylink-ui.properties";
-    private static final int FEATURE_OWNER_COLUMN = 0;
-    private static final int FEATURE_STATUS_COLUMN = 5;
+    private static final int FEATURE_OWNER_MODEL_COLUMN = 0;
+    private static final int FEATURE_STATUS_MODEL_COLUMN = 5;
     static final String PRIVATE_NOTES_CHECKING_STATUS =
             "Implemented (checking local TLS 1.3 truststore; host listener checked on send)";
 
@@ -146,27 +148,22 @@ public final class StarterFrame extends JFrame {
 
         Properties uiProps = loadUiProperties();
         String title = uiProps.getProperty("app.title", "StudyLink Desktop Client");
-        String subtitle = uiProps.getProperty(
-                "app.subtitle",
-                "Classroom LAN Study Collaboration — Rooms, Discovery, Chat, Shared Files & Private Notes (Java 21 + FlatLaf Light)"
-        );
-        String statusBanner = uiProps.getProperty(
-                "app.status.banner",
-                "StudyLink M1–M5 client features are integrated. Closing this window disconnects any active session."
-        );
         int width = parseDimension(uiProps.getProperty("window.width"), 980);
         int height = parseDimension(uiProps.getProperty("window.height"), 740);
 
         setTitle(title);
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
-        setPreferredSize(new Dimension(width, height));
+        Rectangle available = GraphicsEnvironment.getLocalGraphicsEnvironment().getMaximumWindowBounds();
+        setPreferredSize(new Dimension(Math.min(width, available.width), Math.min(height, available.height)));
 
         this.chatPanel = chatPanel;
         this.roomLifecyclePanel = new RoomLifecyclePanel(config, roomClient, chatPanel);
+        this.tabs = new JTabbedPane();
         this.presenceRosterPanel = new PresenceRosterPanel(config);
         this.discoveryConnectionPanel = new DiscoveryConnectionPanel(config, endpoint -> {
             roomLifecyclePanel.hostField().setText(endpoint.host());
             roomLifecyclePanel.portField().setText(Integer.toString(endpoint.port()));
+            tabs.setSelectedIndex(0);
             roomLifecyclePanel.displayNameField().requestFocusInWindow();
         });
         // M3 S13: one Shared Files panel for the window's lifetime, kept in step with the joined room by
@@ -211,58 +208,49 @@ public final class StarterFrame extends JFrame {
         JPanel root = new JPanel(new BorderLayout(12, 12));
         root.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
 
-        // Header panel
-        JPanel headerPanel = new JPanel(new BorderLayout(4, 4));
+        JPanel header = new JPanel(new BorderLayout(12, 0));
         JLabel titleLabel = new JLabel(title);
-        titleLabel.setFont(titleLabel.getFont().deriveFont(Font.BOLD, 18f));
-        JLabel subtitleLabel = new JLabel(subtitle);
-        subtitleLabel.setForeground(new Color(80, 90, 105));
-        headerPanel.add(titleLabel, BorderLayout.NORTH);
-        headerPanel.add(subtitleLabel, BorderLayout.SOUTH);
-        root.add(headerPanel, BorderLayout.NORTH);
+        titleLabel.setFont(titleLabel.getFont().deriveFont(Font.BOLD, 22f));
+        header.add(titleLabel, BorderLayout.WEST);
+        JLabel session = roomLifecyclePanel.sessionHeading();
+        session.getAccessibleContext().setAccessibleName("Current student and study room");
+        session.setHorizontalAlignment(SwingConstants.RIGHT);
+        header.add(session, BorderLayout.CENTER);
+        root.add(header, BorderLayout.NORTH);
 
-        // Tab 1: Unified Discovery (M2) + Room Session (M1) + Live Chat & Roster (M5 + M2) workspace
-        JPanel topWorkspace = new JPanel(new BorderLayout(8, 8));
-        topWorkspace.add(discoveryConnectionPanel, BorderLayout.NORTH);
-        topWorkspace.add(roomLifecyclePanel, BorderLayout.CENTER);
-        topWorkspace.add(privateNoteBar, BorderLayout.SOUTH);
+        JPanel conversation = new JPanel(new BorderLayout(0, 10));
+        chatPanel.setBorder(BorderFactory.createTitledBorder("Room chat"));
+        conversation.add(chatPanel, BorderLayout.CENTER);
+        conversation.add(privateNoteBar, BorderLayout.SOUTH);
 
-        JPanel chatContainer = new JPanel(new BorderLayout());
-        chatContainer.setBorder(BorderFactory.createTitledBorder("4. Live Room Chat (Java NIO — M5)"));
-        chatContainer.add(chatPanel, BorderLayout.CENTER);
-
-        JSplitPane bottomSplit = new JSplitPane(
-                JSplitPane.HORIZONTAL_SPLIT,
-                chatContainer,
-                presenceRosterPanel
-        );
-        bottomSplit.setResizeWeight(0.72);
-        bottomSplit.setContinuousLayout(true);
-        bottomSplit.setBorder(BorderFactory.createEmptyBorder());
-
-        JSplitPane workspaceSplit = new JSplitPane(
-                JSplitPane.VERTICAL_SPLIT,
-                topWorkspace,
-                bottomSplit
-        );
-        workspaceSplit.setResizeWeight(0.52);
-        workspaceSplit.setContinuousLayout(true);
-        workspaceSplit.setBorder(BorderFactory.createEmptyBorder());
+        JPanel workspace = new JPanel(new BorderLayout(10, 0));
+        workspace.setBorder(BorderFactory.createEmptyBorder(10, 4, 6, 4));
+        roomLifecyclePanel.setPreferredSize(new Dimension(250, 400));
+        presenceRosterPanel.setPreferredSize(new Dimension(182, 400));
+        workspace.add(roomLifecyclePanel, BorderLayout.WEST);
+        workspace.add(conversation, BorderLayout.CENTER);
+        workspace.add(presenceRosterPanel, BorderLayout.EAST);
+        workspace.setPreferredSize(new Dimension(910, 440));
+        JScrollPane workspaceScroll = new JScrollPane(workspace);
+        workspaceScroll.setBorder(BorderFactory.createEmptyBorder());
+        workspaceScroll.getHorizontalScrollBar().setUnitIncrement(24);
+        workspaceScroll.getVerticalScrollBar().setUnitIncrement(24);
 
         DefaultTableModel featureTableModel = buildFeatureTableModel(config);
         this.featureTable = buildFeatureTable(featureTableModel);
-        this.tabs = new JTabbedPane();
-        tabs.addTab("Room Session, Discovery & Live Chat (M1 + M2 + M5)", workspaceSplit);
+        tabs.addTab("Study Room", workspaceScroll);
+        tabs.addTab("Find Server", new JScrollPane(discoveryConnectionPanel));
         tabs.addTab("Shared Files", sharedFilesPanel);
-        tabs.addTab("Configuration & Service Endpoints", buildOverviewTab(config, configSource, featureTable));
+        JPanel overview = buildOverviewTab(config, configSource, featureTable);
+        overview.add(roomLifecyclePanel.sessionDetails(), BorderLayout.SOUTH);
+        tabs.addTab("Overview", new JScrollPane(overview));
+        for (int index = 0; index < tabs.getTabCount(); index++) {
+            tabs.setMnemonicAt(index, KeyEvent.VK_1 + index);
+        }
         root.add(tabs, BorderLayout.CENTER);
 
-        // Footer panel with status and close button
         JPanel footerPanel = new JPanel(new BorderLayout(8, 8));
-        JLabel statusLabel = new JLabel(statusBanner, SwingConstants.LEFT);
-        statusLabel.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
-        footerPanel.add(statusLabel, BorderLayout.CENTER);
-
+        footerPanel.add(roomLifecyclePanel.roomFeedback(), BorderLayout.CENTER);
         JPanel buttonBar = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
         JButton closeButton = new JButton("Close Window");
         closeButton.addActionListener(e -> dispose());
@@ -320,7 +308,7 @@ public final class StarterFrame extends JFrame {
         return privateNoteBar;
     }
 
-    /** Package-private: feature overview table shown in the Configuration & Service Endpoints tab. */
+    /** Package-private: feature overview table shown in the Overview tab. */
     JTable featureTable() {
         return featureTable;
     }
@@ -475,7 +463,7 @@ public final class StarterFrame extends JFrame {
                 SwingUtilities.invokeLater(() -> {
                     try {
                         if (!cleanedUp.get() && isDisplayable()) {
-                            model.setValueAt(resolvedStatus, privateNotesRow, FEATURE_STATUS_COLUMN);
+                            model.setValueAt(resolvedStatus, privateNotesRow, FEATURE_STATUS_MODEL_COLUMN);
                         }
                     } finally {
                         completion.complete(null);
@@ -517,18 +505,21 @@ public final class StarterFrame extends JFrame {
         JTable table = new JTable(model);
         table.setRowHeight(26);
         table.getTableHeader().setReorderingAllowed(false);
-        table.getColumnModel().getColumn(0).setPreferredWidth(55);
         table.getColumnModel().getColumn(1).setPreferredWidth(85);
         table.getColumnModel().getColumn(2).setPreferredWidth(65);
         table.getColumnModel().getColumn(3).setPreferredWidth(210);
         table.getColumnModel().getColumn(4).setPreferredWidth(260);
         table.getColumnModel().getColumn(5).setPreferredWidth(300);
+        int ownerViewColumn = table.convertColumnIndexToView(FEATURE_OWNER_MODEL_COLUMN);
+        if (ownerViewColumn >= 0) {
+            table.removeColumn(table.getColumnModel().getColumn(ownerViewColumn));
+        }
         return table;
     }
 
     private static int findFeatureRow(DefaultTableModel model, String ownerCode) {
         for (int row = 0; row < model.getRowCount(); row++) {
-            if (ownerCode.equals(model.getValueAt(row, FEATURE_OWNER_COLUMN))) {
+            if (ownerCode.equals(model.getValueAt(row, FEATURE_OWNER_MODEL_COLUMN))) {
                 return row;
             }
         }
