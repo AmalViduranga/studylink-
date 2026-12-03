@@ -2,12 +2,12 @@ package lk.studylink.client.ui;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
-import java.awt.Component;
 import java.awt.Dimension;
-import java.awt.GridLayout;
+import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
+import java.awt.GridLayout;
 import java.awt.Insets;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -21,7 +21,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.BorderFactory;
-import javax.swing.DefaultListCellRenderer;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
 import javax.swing.JLabel;
@@ -59,9 +58,9 @@ import lk.studylink.shared.model.SessionInfo;
  */
 public final class RoomLifecyclePanel extends JPanel {
 
-    private static final Color SUBTLE_COLOR = new Color(85, 95, 110);
-    private static final Color CONNECTED_COLOR = new Color(22, 115, 58);
-    private static final Color ERROR_COLOR = new Color(180, 38, 38);
+    private static final Color SUBTLE_COLOR = UiTheme.TEXT_SECONDARY;
+    private static final Color CONNECTED_COLOR = UiTheme.SUCCESS_GREEN;
+    private static final Color ERROR_COLOR = UiTheme.ERROR_RED;
     private static final int LIVENESS_POLL_MS = 400;
 
     private final StudyLinkConfig config;
@@ -626,34 +625,40 @@ public final class RoomLifecyclePanel extends JPanel {
     }
 
     private void initializeLayout() {
-        setLayout(new BorderLayout(12, 12));
+        setLayout(new BorderLayout(0, 12));
+        setOpaque(false);
         setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 0));
 
-        // Connection form
+        // Connection card
+        JPanel connectionCard = UiTheme.createCardPanel(new BorderLayout(0, 8), 12, 12);
+        connectionCard.add(UiTheme.sectionTitle("Connection"), BorderLayout.NORTH);
+
         JPanel connectionPanel = new JPanel(new GridBagLayout());
-        connectionPanel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Connection"),
-                BorderFactory.createEmptyBorder(8, 8, 8, 8)
-        ));
+        connectionPanel.setOpaque(false);
 
         hostField.setText(config.serverHost());
         hostField.getAccessibleContext().setAccessibleName("Server host or IPv4 address");
+        UiTheme.styleTextField(hostField, 32);
 
         portField.setText(Integer.toString(config.roomsPort()));
         portField.getAccessibleContext().setAccessibleName("Server TCP control port");
+        UiTheme.styleTextField(portField, 32);
 
         displayNameField.putClientProperty(
                 "JTextField.placeholderText",
                 "2–24 chars (letters, digits, spaces)"
         );
         displayNameField.getAccessibleContext().setAccessibleName("Student display name");
+        UiTheme.styleTextField(displayNameField, 32);
 
         connectButton.setMnemonic(java.awt.event.KeyEvent.VK_C);
         connectButton.getAccessibleContext().setAccessibleName("Connect to server");
+        UiTheme.styleSuccessButton(connectButton);
         disconnectButton.getAccessibleContext().setAccessibleName("Disconnect from server");
+        UiTheme.styleDangerButton(disconnectButton);
 
         GridBagConstraints gbc = new GridBagConstraints();
-        gbc.insets = new Insets(3, 3, 3, 3);
+        gbc.insets = new Insets(2, 2, 2, 2);
         gbc.fill = GridBagConstraints.HORIZONTAL;
         gbc.anchor = GridBagConstraints.LINE_START;
         gbc.gridx = 0;
@@ -666,10 +671,12 @@ public final class RoomLifecyclePanel extends JPanel {
         gbc.gridy++;
         gbc.gridx = 0;
         gbc.weightx = 1;
+        gbc.insets = new Insets(0, 2, 6, 4);
         hostField.setColumns(10);
         connectionPanel.add(hostField, gbc);
         gbc.gridx = 1;
         gbc.weightx = 0;
+        gbc.insets = new Insets(0, 2, 6, 2);
         portField.setColumns(6);
         portField.setMinimumSize(portField.getPreferredSize());
         connectionPanel.add(portField, gbc);
@@ -677,63 +684,96 @@ public final class RoomLifecyclePanel extends JPanel {
         gbc.gridwidth = 2;
         gbc.weightx = 1;
         gbc.gridy++;
+        gbc.insets = new Insets(2, 2, 2, 2);
         connectionPanel.add(fieldLabel("Display name", displayNameField), gbc);
         gbc.gridy++;
+        gbc.insets = new Insets(0, 2, 8, 2);
         connectionPanel.add(displayNameField, gbc);
         gbc.gridy++;
-        JPanel sessionButtons = new JPanel(new GridLayout(1, 2, 6, 0));
+        gbc.insets = new Insets(2, 2, 0, 2);
+        JPanel sessionButtons = new JPanel(new GridLayout(1, 2, 8, 0));
+        sessionButtons.setOpaque(false);
         sessionButtons.add(connectButton);
         sessionButtons.add(disconnectButton);
         connectionPanel.add(sessionButtons, gbc);
-        add(connectionPanel, BorderLayout.NORTH);
+        connectionCard.add(connectionPanel, BorderLayout.CENTER);
+        add(connectionCard, BorderLayout.NORTH);
 
-        JPanel roomsPanel = new JPanel(new BorderLayout(6, 6));
-        roomsPanel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Study rooms"),
-                BorderFactory.createEmptyBorder(6, 6, 6, 6)
-        ));
+        // Study rooms card
+        JPanel roomsPanel = UiTheme.createCardPanel(new BorderLayout(0, 8), 12, 12);
+        roomsPanel.add(UiTheme.sectionTitle("Study rooms"), BorderLayout.NORTH);
+
         roomList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         roomList.setVisibleRowCount(5);
+        roomList.setBackground(UiTheme.SURFACE_WHITE);
+        roomList.setFixedCellHeight(52);
         roomList.getAccessibleContext().setAccessibleName("Available study rooms");
-        roomList.setCellRenderer(new DefaultListCellRenderer() {
-            @Override
-            public Component getListCellRendererComponent(
-                    JList<?> list,
-                    Object value,
-                    int index,
-                    boolean isSelected,
-                    boolean cellHasFocus
-            ) {
-                super.getListCellRendererComponent(list, value, index, isSelected, cellHasFocus);
-                if (value instanceof RoomDefinition room) {
-                    setText(room.displayName() + "  [" + room.id() + "]");
-                }
-                return this;
+        roomList.setCellRenderer((list, room, index, isSelected, cellHasFocus) -> {
+            JPanel row = new JPanel(new BorderLayout(8, 0));
+            row.setOpaque(true);
+            boolean active = visibleBinding != null && room != null && room.id().equals(visibleBinding.roomId());
+            row.setBackground(isSelected ? UiTheme.SELECTED_BLUE : UiTheme.SURFACE_WHITE);
+            row.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, isSelected ? 3 : 0, 1, 0,
+                            isSelected ? UiTheme.PRIMARY_BLUE : UiTheme.BORDER_LIGHT),
+                    BorderFactory.createEmptyBorder(6, isSelected ? 7 : 10, 6, 10)
+            ));
+
+            JPanel textStack = new JPanel(new GridLayout(2, 1, 0, 1));
+            textStack.setOpaque(false);
+            JLabel nameLabel = new JLabel(room == null ? "" : room.displayName());
+            nameLabel.setFont(nameLabel.getFont().deriveFont(active || isSelected ? Font.BOLD : Font.PLAIN, 13f));
+            nameLabel.setForeground(UiTheme.TEXT_PRIMARY);
+            JLabel idLabel = new JLabel(room == null ? "" : room.id());
+            idLabel.setFont(idLabel.getFont().deriveFont(Font.PLAIN, 11f));
+            idLabel.setForeground(UiTheme.TEXT_MUTED);
+            textStack.add(nameLabel);
+            textStack.add(idLabel);
+            row.add(textStack, BorderLayout.CENTER);
+
+            if (active) {
+                JLabel badge = UiTheme.createBadgeLabel("Active", UiTheme.SUCCESS_GREEN_SOFT, UiTheme.SUCCESS_GREEN);
+                badge.setIcon(UiTheme.statusDotIcon(7, UiTheme.SUCCESS_GREEN));
+                badge.setIconTextGap(5);
+                JPanel badgeWrap = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 6));
+                badgeWrap.setOpaque(false);
+                badgeWrap.add(badge);
+                row.add(badgeWrap, BorderLayout.EAST);
             }
+            return row;
         });
 
         JScrollPane roomScroll = new JScrollPane(roomList);
-        roomScroll.setPreferredSize(new Dimension(230, 100));
+        UiTheme.styleScrollPane(roomScroll);
+        roomScroll.setPreferredSize(new Dimension(240, 140));
         roomsPanel.add(roomScroll, BorderLayout.CENTER);
 
-        JPanel roomButtons = new JPanel(new GridLayout(0, 1, 0, 4));
+        JPanel roomButtons = new JPanel(new GridLayout(0, 1, 0, 6));
+        roomButtons.setOpaque(false);
         joinSwitchButton.setMnemonic(java.awt.event.KeyEvent.VK_J);
         joinSwitchButton.getAccessibleContext().setAccessibleName("Join or switch to selected study room");
+        UiTheme.stylePrimaryButton(joinSwitchButton);
         leaveButton.getAccessibleContext().setAccessibleName("Leave current study room");
+        UiTheme.styleSoftDangerButton(leaveButton);
         refreshRoomsButton.getAccessibleContext().setAccessibleName("Refresh study room list");
+        UiTheme.styleNeutralButton(refreshRoomsButton);
         roomButtons.add(joinSwitchButton);
         roomButtons.add(leaveButton);
         roomButtons.add(refreshRoomsButton);
         roomsPanel.add(roomButtons, BorderLayout.SOUTH);
 
         add(roomsPanel, BorderLayout.CENTER);
-        add(statusBannerLabel, BorderLayout.SOUTH);
+
+        sessionHeading.setFont(sessionHeading.getFont().deriveFont(Font.BOLD, 12f));
+        sessionHeading.setForeground(UiTheme.TEXT_SECONDARY);
+        sessionHeading.setIcon(UiTheme.statusDotIcon(9, UiTheme.TEXT_MUTED));
+        sessionHeading.setIconTextGap(7);
+        sessionHeading.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 4));
+        statusBannerLabel.setFont(statusBannerLabel.getFont().deriveFont(Font.PLAIN, 12f));
     }
 
     private static JLabel fieldLabel(String text, JTextField field) {
-        JLabel label = new JLabel(text);
-        label.setLabelFor(field);
-        return label;
+        return UiTheme.fieldCaption(text, field);
     }
 
     JLabel sessionHeading() {
@@ -745,41 +785,48 @@ public final class RoomLifecyclePanel extends JPanel {
     }
 
     JPanel sessionDetails() {
-        JPanel statePanel = new JPanel(new GridBagLayout());
-        statePanel.setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Session details"),
-                BorderFactory.createEmptyBorder(8, 10, 8, 10)
-        ));
+        JPanel card = UiTheme.createCardPanel(new BorderLayout(6, 6), 10, 14);
+        card.add(UiTheme.sectionTitle("Session details"), BorderLayout.NORTH);
 
+        JPanel statePanel = new JPanel(new GridBagLayout());
+        statePanel.setOpaque(false);
 
         connectionStateLabel.setFont(connectionStateLabel.getFont().deriveFont(Font.BOLD));
         connectionStateLabel.setForeground(SUBTLE_COLOR);
         activeRoomLabel.setFont(activeRoomLabel.getFont().deriveFont(Font.BOLD));
         activeRoomLabel.setForeground(SUBTLE_COLOR);
+        sessionSummaryLabel.setForeground(UiTheme.TEXT_PRIMARY);
+        servicePortsLabel.setForeground(UiTheme.TEXT_PRIMARY);
 
         addStateRow(statePanel, 0, "Connection Status:", connectionStateLabel);
         addStateRow(statePanel, 1, "Registered Session:", sessionSummaryLabel);
         addStateRow(statePanel, 2, "Active Study Room:", activeRoomLabel);
         addStateRow(statePanel, 3, "Advertised Ports:", servicePortsLabel);
 
-        return statePanel;
+        card.add(statePanel, BorderLayout.CENTER);
+        return card;
     }
 
     private static void addStateRow(JPanel panel, int row, String title, JLabel valueLabel) {
         GridBagConstraints labelGbc = new GridBagConstraints();
         labelGbc.gridx = 0;
         labelGbc.gridy = row;
-        labelGbc.anchor = GridBagConstraints.NORTHWEST;
-        labelGbc.insets = new Insets(4, 4, 4, 8);
-        panel.add(new JLabel(title), labelGbc);
+        labelGbc.anchor = GridBagConstraints.WEST;
+        labelGbc.insets = new Insets(3, 0, 3, 14);
+        JLabel keyLabel = new JLabel(title);
+        keyLabel.setForeground(UiTheme.TEXT_SECONDARY);
+        keyLabel.setFont(keyLabel.getFont().deriveFont(Font.BOLD, 12f));
+        keyLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 4));
+        panel.add(keyLabel, labelGbc);
 
         GridBagConstraints valGbc = new GridBagConstraints();
         valGbc.gridx = 1;
         valGbc.gridy = row;
         valGbc.weightx = 1.0;
         valGbc.fill = GridBagConstraints.HORIZONTAL;
-        valGbc.anchor = GridBagConstraints.NORTHWEST;
-        valGbc.insets = new Insets(4, 0, 4, 4);
+        valGbc.anchor = GridBagConstraints.WEST;
+        valGbc.insets = new Insets(3, 0, 3, 0);
+        valueLabel.setMinimumSize(new Dimension(0, valueLabel.getPreferredSize().height));
         panel.add(valueLabel, valGbc);
     }
 
@@ -968,9 +1015,14 @@ public final class RoomLifecyclePanel extends JPanel {
         if (connectedInUi && visibleSession != null) {
             String room = visibleBinding == null ? "Choose a room" : resolveRoomDefinition(visibleBinding.roomId()).displayName();
             sessionHeading.setText("Connected as " + visibleSession.displayName() + "  ·  " + room);
+            sessionHeading.setForeground(UiTheme.TEXT_PRIMARY);
+            sessionHeading.setIcon(UiTheme.statusDotIcon(9, UiTheme.SUCCESS_GREEN));
         } else {
             sessionHeading.setText(connectionStateLabel.getText());
+            sessionHeading.setForeground(UiTheme.TEXT_SECONDARY);
+            sessionHeading.setIcon(UiTheme.statusDotIcon(9, UiTheme.TEXT_MUTED));
         }
+        roomList.repaint();
         boolean idle = !operationInFlight && !disposed.get();
         hostField.setEnabled(idle && !connectedInUi);
         portField.setEnabled(idle && !connectedInUi);

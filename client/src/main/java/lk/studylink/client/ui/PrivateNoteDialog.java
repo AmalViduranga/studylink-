@@ -19,9 +19,11 @@ final class PrivateNoteDialog extends JDialog {
         super(owner, "Private note to host", Dialog.ModalityType.MODELESS);
         Objects.requireNonNull(panel, "panel must not be null");
         setDefaultCloseOperation(WindowConstants.HIDE_ON_CLOSE);
+        setIconImages(UiTheme.appWindowIcons());
         panel.setCloseAction(() -> setVisible(false));
         setContentPane(panel);
         pack();
+        setMinimumSize(getSize());
         setLocationRelativeTo(owner);
     }
 }

@@ -10,6 +10,7 @@ import javax.swing.Timer;
 import lk.studylink.client.ui.ChatPanel;
 import lk.studylink.client.ui.RoomLifecyclePanel;
 import lk.studylink.client.ui.StarterFrame;
+import lk.studylink.client.ui.UiTheme;
 import lk.studylink.shared.config.CliOptions;
 import lk.studylink.shared.config.ConfigException;
 import lk.studylink.shared.config.ConfigLoader;
@@ -101,6 +102,7 @@ public final class DesktopMain {
 
         SwingUtilities.invokeLater(() -> {
             FlatLightLaf.setup();
+            UiTheme.installFlatLafDefaults();
             StarterFrame frame = new StarterFrame(loaded.config(), loaded.sourceDescription());
             frame.setVisible(true);
             out.println("[studylink-client] Opened StudyLink desktop window on Swing EDT using FlatLaf Light "

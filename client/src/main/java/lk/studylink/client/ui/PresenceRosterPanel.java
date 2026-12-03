@@ -2,6 +2,8 @@ package lk.studylink.client.ui;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.event.KeyEvent;
 import java.io.IOException;
 import java.util.List;
@@ -36,9 +38,9 @@ import lk.studylink.shared.model.RoomBinding;
  */
 public final class PresenceRosterPanel extends JPanel {
 
-    private static final Color SUBTLE_COLOR = new Color(85, 95, 110);
-    private static final Color OK_COLOR = new Color(22, 115, 58);
-    private static final Color WARN_COLOR = new Color(165, 95, 10);
+    private static final Color SUBTLE_COLOR = UiTheme.TEXT_SECONDARY;
+    private static final Color OK_COLOR = UiTheme.SUCCESS_GREEN;
+    private static final Color WARN_COLOR = UiTheme.WARNING_AMBER;
 
     private final PresenceClient presenceClient;
     private final ExecutorService lifecycleExecutor;
@@ -47,11 +49,13 @@ public final class PresenceRosterPanel extends JPanel {
 
     private final DefaultListModel<PresenceEntry> memberModel = new DefaultListModel<>();
     private final JList<PresenceEntry> memberList = new JList<>(memberModel);
+    private final JLabel countBadge = UiTheme.createBadgeLabel("0", UiTheme.WORKSPACE_BG, UiTheme.TEXT_SECONDARY);
     private final JLabel statusLabel = new JLabel("Outside all rooms");
     private final JButton pauseResumeButton = new JButton("Pause Presence");
 
     private volatile Endpoint activeEndpoint;
     private volatile RoomBinding activeBinding;
+    private volatile String localDisplayName;
     private boolean paused = false;
 
     public PresenceRosterPanel(StudyLinkConfig config) {
@@ -96,8 +100,10 @@ public final class PresenceRosterPanel extends JPanel {
                 generation.incrementAndGet();
                 lifecycleExecutor.execute(presenceClient::stop);
                 pauseResumeButton.setText("Resume Presence");
+                UiTheme.styleWarningSoftButton(pauseResumeButton);
                 statusLabel.setText("Presence paused (demo)");
                 statusLabel.setForeground(WARN_COLOR);
+                memberList.repaint();
             } else {
                 startPresenceForCurrentBinding(false);
             }
@@ -115,7 +121,9 @@ public final class PresenceRosterPanel extends JPanel {
         runOnEdt(() -> {
             paused = false;
             memberModel.clear();
+            updateCountBadge(0, false);
             pauseResumeButton.setText("Pause Presence");
+            UiTheme.styleNeutralButton(pauseResumeButton);
             pauseResumeButton.setEnabled(false);
             statusLabel.setText("Outside all rooms");
             statusLabel.setForeground(SUBTLE_COLOR);
@@ -153,6 +161,14 @@ public final class PresenceRosterPanel extends JPanel {
         return activeEndpoint;
     }
 
+    /** Package-private: authoritative display name of the local student for "(you)" labelling. */
+    void setLocalDisplayName(String displayName) {
+        if (!Objects.equals(this.localDisplayName, displayName)) {
+            this.localDisplayName = displayName;
+            runOnEdt(memberList::repaint);
+        }
+    }
+
     private void startPresenceForCurrentBinding(boolean clearExistingMembers) {
         Endpoint endpoint = this.activeEndpoint;
         RoomBinding binding = this.activeBinding;
@@ -168,8 +184,10 @@ public final class PresenceRosterPanel extends JPanel {
             paused = false;
             if (clearExistingMembers) {
                 memberModel.clear();
+                updateCountBadge(0, false);
             }
             pauseResumeButton.setText("Pause Presence");
+            UiTheme.styleNeutralButton(pauseResumeButton);
             pauseResumeButton.setEnabled(true);
             statusLabel.setText("Updating online roster...");
             statusLabel.setForeground(SUBTLE_COLOR);
@@ -194,6 +212,7 @@ public final class PresenceRosterPanel extends JPanel {
                             for (PresenceEntry entry : members) {
                                 memberModel.addElement(entry);
                             }
+                            updateCountBadge(members.size(), true);
                             statusLabel.setText("Online members: " + members.size());
                             statusLabel.setForeground(OK_COLOR);
                         });
@@ -225,24 +244,83 @@ public final class PresenceRosterPanel extends JPanel {
         });
     }
 
+    private void updateCountBadge(int count, boolean active) {
+        countBadge.setText(Integer.toString(count));
+        if (active && count > 0) {
+            countBadge.setBackground(UiTheme.SUCCESS_GREEN_SOFT);
+            countBadge.setForeground(UiTheme.SUCCESS_GREEN);
+        } else {
+            countBadge.setBackground(UiTheme.WORKSPACE_BG);
+            countBadge.setForeground(UiTheme.TEXT_SECONDARY);
+        }
+    }
+
     private void initializeLayout() {
-        setLayout(new BorderLayout(6, 6));
-        setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Online members"),
-                BorderFactory.createEmptyBorder(6, 8, 6, 8)
-        ));
+        setLayout(new BorderLayout(0, 8));
+        UiTheme.styleCard(this, 12, 12);
+
+        JPanel header = new JPanel(new BorderLayout(8, 0));
+        header.setOpaque(false);
+        header.add(UiTheme.sectionTitle("Online members"), BorderLayout.WEST);
+        JPanel badgeWrap = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 0));
+        badgeWrap.setOpaque(false);
+        badgeWrap.add(countBadge);
+        header.add(badgeWrap, BorderLayout.EAST);
+        add(header, BorderLayout.NORTH);
 
         memberList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
+        memberList.setBackground(UiTheme.SURFACE_WHITE);
+        memberList.setFixedCellHeight(42);
         memberList.getAccessibleContext().setAccessibleName("Online room members list");
-        add(new JScrollPane(memberList), BorderLayout.CENTER);
+        memberList.setCellRenderer((list, entry, index, isSelected, cellHasFocus) -> {
+            JPanel row = new JPanel(new BorderLayout(8, 0));
+            row.setOpaque(true);
+            row.setBackground(isSelected ? UiTheme.SELECTED_BLUE : UiTheme.SURFACE_WHITE);
+            row.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, 0, 1, 0, UiTheme.BORDER_LIGHT),
+                    BorderFactory.createEmptyBorder(6, 8, 6, 8)
+            ));
+
+            String name = entry == null ? "" : entry.displayName();
+            boolean isSelf = localDisplayName != null && !localDisplayName.isBlank()
+                    && localDisplayName.equalsIgnoreCase(name);
+
+            JLabel avatar = new JLabel(UiTheme.avatarIcon(name, 26));
+            row.add(avatar, BorderLayout.WEST);
+
+            JPanel namePanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 4, 4));
+            namePanel.setOpaque(false);
+            JLabel nameLabel = new JLabel(name);
+            nameLabel.setFont(nameLabel.getFont().deriveFont(isSelf ? Font.BOLD : Font.PLAIN, 13f));
+            nameLabel.setForeground(UiTheme.TEXT_PRIMARY);
+            namePanel.add(nameLabel);
+            if (isSelf) {
+                JLabel youLabel = new JLabel("(you)");
+                youLabel.setFont(youLabel.getFont().deriveFont(Font.PLAIN, 12f));
+                youLabel.setForeground(UiTheme.PRIMARY_BLUE);
+                youLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 4));
+                namePanel.add(youLabel);
+            }
+            row.add(namePanel, BorderLayout.CENTER);
+
+            JLabel indicator = new JLabel(UiTheme.statusDotIcon(8, paused ? UiTheme.WARNING_AMBER : UiTheme.SUCCESS_GREEN));
+            row.add(indicator, BorderLayout.EAST);
+            return row;
+        });
+        JScrollPane scrollPane = new JScrollPane(memberList);
+        UiTheme.styleScrollPane(scrollPane);
+        add(scrollPane, BorderLayout.CENTER);
 
         pauseResumeButton.setMnemonic(KeyEvent.VK_P);
         pauseResumeButton.setEnabled(false);
         pauseResumeButton.getAccessibleContext().setAccessibleName("Pause or resume UDP presence heartbeats");
+        UiTheme.styleNeutralButton(pauseResumeButton);
         pauseResumeButton.addActionListener(e -> togglePauseResume());
 
-        JPanel footer = new JPanel(new BorderLayout(6, 4));
+        JPanel footer = new JPanel(new BorderLayout(0, 6));
+        footer.setOpaque(false);
         statusLabel.setForeground(SUBTLE_COLOR);
+        statusLabel.setFont(statusLabel.getFont().deriveFont(Font.PLAIN, 12f));
         footer.add(statusLabel, BorderLayout.NORTH);
         footer.add(pauseResumeButton, BorderLayout.SOUTH);
         add(footer, BorderLayout.SOUTH);
