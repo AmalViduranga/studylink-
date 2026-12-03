@@ -2,7 +2,9 @@ package lk.studylink.client.ui;
 
 import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Dimension;
 import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
@@ -34,6 +36,7 @@ import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JList;
 import javax.swing.JPanel;
+import javax.swing.JProgressBar;
 import javax.swing.JScrollPane;
 import javax.swing.JTextField;
 import javax.swing.ListSelectionModel;
@@ -52,10 +55,10 @@ import lk.studylink.shared.model.Endpoint;
  */
 public final class DiscoveryConnectionPanel extends JPanel {
 
-    private static final Color SUBTLE_COLOR = new Color(85, 95, 110);
-    private static final Color OK_COLOR = new Color(22, 115, 58);
-    private static final Color WARN_COLOR = new Color(165, 95, 10);
-    private static final Color ERROR_COLOR = new Color(180, 38, 38);
+    private static final Color SUBTLE_COLOR = UiTheme.TEXT_SECONDARY;
+    private static final Color OK_COLOR = UiTheme.SUCCESS_GREEN;
+    private static final Color WARN_COLOR = UiTheme.WARNING_AMBER;
+    private static final Color ERROR_COLOR = UiTheme.ERROR_RED;
     static final String DEFAULT_BROADCAST_LABEL = "All / Default Broadcast (255.255.255.255)";
 
     private final DiscoveryClient discoveryClient;
@@ -66,6 +69,7 @@ public final class DiscoveryConnectionPanel extends JPanel {
 
     private final JComboBox<InterfaceOption> interfaceCombo = new JComboBox<>();
     private final JButton findServerButton = new JButton("Find Server");
+    private final JProgressBar searchProgressBar = new JProgressBar();
     private final DefaultListModel<Endpoint> discoveredModel = new DefaultListModel<>();
     private final JList<Endpoint> discoveredList = new JList<>(discoveredModel);
     private final JButton useSelectedButton = new JButton("Use Selected");
@@ -134,6 +138,8 @@ public final class DiscoveryConnectionPanel extends JPanel {
             long gen = searchGeneration.incrementAndGet();
 
             findServerButton.setEnabled(false);
+            searchProgressBar.setIndeterminate(true);
+            searchProgressBar.setVisible(true);
             statusLabel.setText("Searching...");
             statusLabel.setForeground(SUBTLE_COLOR);
 
@@ -150,6 +156,8 @@ public final class DiscoveryConnectionPanel extends JPanel {
                             return;
                         }
                         findServerButton.setEnabled(true);
+                        searchProgressBar.setIndeterminate(false);
+                        searchProgressBar.setVisible(false);
                         discoveredModel.clear();
                         for (Endpoint ep : found) {
                             discoveredModel.addElement(ep);
@@ -174,6 +182,8 @@ public final class DiscoveryConnectionPanel extends JPanel {
                             return;
                         }
                         findServerButton.setEnabled(true);
+                        searchProgressBar.setIndeterminate(false);
+                        searchProgressBar.setVisible(false);
                         statusLabel.setText("Discovery failed: " + ex.getMessage() + " (enter address manually)");
                         statusLabel.setForeground(ERROR_COLOR);
                         result.complete(List.of());
@@ -264,54 +274,123 @@ public final class DiscoveryConnectionPanel extends JPanel {
     }
 
     private void initializeLayout() {
-        setLayout(new BorderLayout(8, 8));
-        setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Find a classroom server"),
-                BorderFactory.createEmptyBorder(6, 8, 6, 8)
-        ));
+        setLayout(new BorderLayout(0, 12));
+        setBackground(UiTheme.WORKSPACE_BG);
+        setBorder(BorderFactory.createEmptyBorder(12, 8, 12, 8));
 
-        JPanel topRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 2));
-        JLabel ifaceLabel = new JLabel("Interface:");
+        // Card 1: LAN Server Discovery
+        JPanel discoveryCard = UiTheme.createCardPanel(new BorderLayout(0, 10), 14, 16);
+
+        JPanel discoveryHeader = new JPanel(new BorderLayout(0, 8));
+        discoveryHeader.setOpaque(false);
+        JPanel titleBox = new JPanel(new BorderLayout(0, 2));
+        titleBox.setOpaque(false);
+        titleBox.add(UiTheme.sectionTitle("Find a classroom server"), BorderLayout.NORTH);
+        JLabel hint = new JLabel("Search the classroom LAN over UDP, then pick a host or enter its address below.");
+        hint.setForeground(UiTheme.TEXT_SECONDARY);
+        hint.setFont(hint.getFont().deriveFont(Font.PLAIN, 12f));
+        titleBox.add(hint, BorderLayout.SOUTH);
+        discoveryHeader.add(titleBox, BorderLayout.NORTH);
+
+        JPanel topRow = new JPanel(new GridBagLayout());
+        topRow.setOpaque(false);
+        JLabel ifaceLabel = UiTheme.fieldCaption("Interface:", interfaceCombo);
         ifaceLabel.setDisplayedMnemonic(KeyEvent.VK_I);
-        ifaceLabel.setLabelFor(interfaceCombo);
         interfaceCombo.getAccessibleContext().setAccessibleName("Network interface selector");
+        Dimension comboPref = interfaceCombo.getPreferredSize();
+        interfaceCombo.setPreferredSize(new Dimension(Math.max(320, comboPref.width), 32));
 
         findServerButton.setMnemonic(KeyEvent.VK_F);
         findServerButton.getAccessibleContext().setAccessibleName("Find StudyLink servers on LAN");
+        UiTheme.stylePrimaryButton(findServerButton);
 
         useSelectedButton.setMnemonic(KeyEvent.VK_U);
         useSelectedButton.setEnabled(false);
         useSelectedButton.getAccessibleContext().setAccessibleName("Use selected discovered server");
+        UiTheme.styleNeutralButton(useSelectedButton);
 
-        topRow.add(ifaceLabel);
-        topRow.add(interfaceCombo);
-        topRow.add(findServerButton);
-        topRow.add(useSelectedButton);
-        add(topRow, BorderLayout.NORTH);
+        GridBagConstraints topGbc = new GridBagConstraints();
+        topGbc.insets = new Insets(0, 0, 0, 8);
+        topGbc.anchor = GridBagConstraints.WEST;
+        topGbc.gridx = 0;
+        topRow.add(ifaceLabel, topGbc);
+        topGbc.gridx = 1;
+        topGbc.weightx = 1.0;
+        topGbc.fill = GridBagConstraints.HORIZONTAL;
+        topRow.add(interfaceCombo, topGbc);
+        topGbc.gridx = 2;
+        topGbc.weightx = 0.0;
+        topGbc.fill = GridBagConstraints.NONE;
+        topRow.add(findServerButton, topGbc);
+        topGbc.gridx = 3;
+        topGbc.insets = new Insets(0, 0, 0, 0);
+        topRow.add(useSelectedButton, topGbc);
+
+        JPanel controlsAndProgress = new JPanel(new BorderLayout(0, 6));
+        controlsAndProgress.setOpaque(false);
+        controlsAndProgress.add(topRow, BorderLayout.CENTER);
+        searchProgressBar.setPreferredSize(new Dimension(100, 5));
+        searchProgressBar.setVisible(false);
+        controlsAndProgress.add(searchProgressBar, BorderLayout.SOUTH);
+        discoveryHeader.add(controlsAndProgress, BorderLayout.SOUTH);
+        discoveryCard.add(discoveryHeader, BorderLayout.NORTH);
 
         discoveredList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
-        discoveredList.setVisibleRowCount(2);
+        discoveredList.setVisibleRowCount(4);
+        discoveredList.setFixedCellHeight(46);
+        discoveredList.setBackground(UiTheme.SURFACE_WHITE);
         discoveredList.getAccessibleContext().setAccessibleName("Discovered StudyLink servers");
+        discoveredList.setCellRenderer((list, endpoint, index, isSelected, cellHasFocus) -> {
+            JPanel row = new JPanel(new BorderLayout(10, 0));
+            row.setOpaque(true);
+            row.setBackground(isSelected ? UiTheme.SELECTED_BLUE : UiTheme.SURFACE_WHITE);
+            row.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createMatteBorder(0, isSelected ? 3 : 0, 1, 0,
+                            isSelected ? UiTheme.PRIMARY_BLUE : UiTheme.BORDER_LIGHT),
+                    BorderFactory.createEmptyBorder(8, isSelected ? 9 : 12, 8, 12)
+            ));
+            row.add(new JLabel(UiTheme.serverNodeIcon(18, isSelected ? UiTheme.PRIMARY_BLUE : UiTheme.TEXT_SECONDARY)),
+                    BorderLayout.WEST);
+            JLabel epLabel = new JLabel(endpoint == null ? "" : endpoint.toString());
+            epLabel.setFont(epLabel.getFont().deriveFont(Font.BOLD, 13f));
+            epLabel.setForeground(UiTheme.TEXT_PRIMARY);
+            row.add(epLabel, BorderLayout.CENTER);
+            JLabel badge = UiTheme.createBadgeLabel("LAN Host", UiTheme.SUCCESS_GREEN_SOFT, UiTheme.SUCCESS_GREEN);
+            JPanel badgeWrap = new JPanel(new FlowLayout(FlowLayout.RIGHT, 0, 2));
+            badgeWrap.setOpaque(false);
+            badgeWrap.add(badge);
+            row.add(badgeWrap, BorderLayout.EAST);
+            return row;
+        });
         JScrollPane listScroll = new JScrollPane(discoveredList);
-        add(listScroll, BorderLayout.CENTER);
+        UiTheme.styleScrollPane(listScroll);
+        discoveryCard.add(listScroll, BorderLayout.CENTER);
+        add(discoveryCard, BorderLayout.CENTER);
+
+        // Card 2: Manual Fallback & Status
+        JPanel manualCard = UiTheme.createCardPanel(new BorderLayout(0, 10), 14, 16);
+        manualCard.add(UiTheme.sectionTitle("Manual connection fallback"), BorderLayout.NORTH);
 
         JPanel bottomPanel = new JPanel(new GridBagLayout());
+        bottomPanel.setOpaque(false);
         GridBagConstraints gbc = new GridBagConstraints();
-        gbc.insets = new Insets(2, 4, 2, 4);
+        gbc.insets = new Insets(2, 0, 4, 8);
         gbc.anchor = GridBagConstraints.WEST;
 
-        JLabel hostLabel = new JLabel("Manual Host:");
+        JLabel hostLabel = UiTheme.fieldCaption("Manual Host:", manualHostField);
         hostLabel.setDisplayedMnemonic(KeyEvent.VK_H);
-        hostLabel.setLabelFor(manualHostField);
         manualHostField.getAccessibleContext().setAccessibleName("Manual server host or IPv4 address");
+        UiTheme.styleTextField(manualHostField, 32);
 
-        JLabel portLabel = new JLabel("Port:");
+        JLabel portLabel = UiTheme.fieldCaption("Port:", manualPortField);
         portLabel.setDisplayedMnemonic(KeyEvent.VK_O);
-        portLabel.setLabelFor(manualPortField);
         manualPortField.getAccessibleContext().setAccessibleName("Manual server TCP control port");
+        UiTheme.styleTextField(manualPortField, 32);
+        manualPortField.setMinimumSize(manualPortField.getPreferredSize());
 
         useManualButton.setMnemonic(KeyEvent.VK_M);
         useManualButton.getAccessibleContext().setAccessibleName("Apply manual host and port");
+        UiTheme.styleNeutralButton(useManualButton);
 
         gbc.gridx = 0;
         gbc.gridy = 0;
@@ -319,7 +398,7 @@ public final class DiscoveryConnectionPanel extends JPanel {
 
         gbc.gridx = 1;
         gbc.fill = GridBagConstraints.HORIZONTAL;
-        gbc.weightx = 0.6;
+        gbc.weightx = 1.0;
         bottomPanel.add(manualHostField, gbc);
 
         gbc.gridx = 2;
@@ -331,16 +410,20 @@ public final class DiscoveryConnectionPanel extends JPanel {
         bottomPanel.add(manualPortField, gbc);
 
         gbc.gridx = 4;
+        gbc.insets = new Insets(2, 0, 4, 0);
         bottomPanel.add(useManualButton, gbc);
 
         gbc.gridx = 0;
         gbc.gridy = 1;
         gbc.gridwidth = 5;
         gbc.fill = GridBagConstraints.HORIZONTAL;
+        gbc.insets = new Insets(6, 0, 0, 0);
         statusLabel.setForeground(SUBTLE_COLOR);
+        statusLabel.setFont(statusLabel.getFont().deriveFont(Font.PLAIN, 12f));
         bottomPanel.add(statusLabel, gbc);
 
-        add(bottomPanel, BorderLayout.SOUTH);
+        manualCard.add(bottomPanel, BorderLayout.CENTER);
+        add(manualCard, BorderLayout.SOUTH);
     }
 
     private void bindActions() {

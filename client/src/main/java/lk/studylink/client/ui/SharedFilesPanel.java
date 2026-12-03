@@ -3,6 +3,7 @@ package lk.studylink.client.ui;
 import java.awt.BorderLayout;
 import java.awt.CardLayout;
 import java.awt.Color;
+import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
@@ -41,6 +42,7 @@ import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.table.AbstractTableModel;
+import javax.swing.table.DefaultTableCellRenderer;
 import lk.studylink.client.files.FileClient;
 import lk.studylink.client.files.FileTransferException;
 import lk.studylink.client.files.TransferCancellation;
@@ -73,10 +75,10 @@ public final class SharedFilesPanel extends JPanel {
 
     static final int TRANSFER_THREADS = 2;
 
-    private static final Color SUBTLE_COLOR = new Color(85, 95, 110);
-    private static final Color OK_COLOR = new Color(22, 115, 58);
-    private static final Color WARN_COLOR = new Color(165, 95, 10);
-    private static final Color ERROR_COLOR = new Color(180, 40, 40);
+    private static final Color SUBTLE_COLOR = UiTheme.TEXT_SECONDARY;
+    private static final Color OK_COLOR = UiTheme.SUCCESS_GREEN;
+    private static final Color WARN_COLOR = UiTheme.WARNING_AMBER;
+    private static final Color ERROR_COLOR = UiTheme.ERROR_RED;
 
     private static final String CARD_TABLE = "table";
     private static final String CARD_EMPTY = "empty";
@@ -528,59 +530,149 @@ public final class SharedFilesPanel extends JPanel {
     }
 
     private void initializeLayout() {
-        setLayout(new BorderLayout(8, 8));
-        setBorder(BorderFactory.createEmptyBorder(10, 10, 10, 10));
+        setLayout(new BorderLayout(0, 12));
+        setBackground(UiTheme.WORKSPACE_BG);
+        setBorder(BorderFactory.createEmptyBorder(12, 8, 12, 8));
 
+        // Header card
+        JPanel headerCard = UiTheme.createCardPanel(new BorderLayout(0, 8), 12, 16);
         titleLabel.setFont(titleLabel.getFont().deriveFont(Font.BOLD, 15f));
-        JPanel header = new JPanel(new BorderLayout(6, 6));
-        header.add(titleLabel, BorderLayout.NORTH);
+        titleLabel.setForeground(UiTheme.TEXT_PRIMARY);
+        JPanel titleRow = new JPanel(new BorderLayout(0, 2));
+        titleRow.setOpaque(false);
+        titleRow.add(titleLabel, BorderLayout.NORTH);
         JLabel hint = new JLabel("PDF and text files up to 5 MiB. Downloads are verified (SHA-256) before they are saved.");
         hint.setForeground(SUBTLE_COLOR);
-        header.add(hint, BorderLayout.CENTER);
-        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        hint.setFont(hint.getFont().deriveFont(Font.PLAIN, 12f));
+        titleRow.add(hint, BorderLayout.SOUTH);
+        headerCard.add(titleRow, BorderLayout.NORTH);
+
+        JPanel actions = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        actions.setOpaque(false);
         refreshButton.setMnemonic(KeyEvent.VK_R);
         uploadButton.setMnemonic(KeyEvent.VK_U);
         downloadButton.setMnemonic(KeyEvent.VK_D);
         refreshButton.setToolTipText("Reload the list of files shared in this room");
         uploadButton.setToolTipText("Share a .pdf or .txt file with everyone in this room");
         downloadButton.setToolTipText("Save the selected file; it is checked against its SHA-256 first");
+        UiTheme.stylePrimaryButton(uploadButton);
+        UiTheme.styleNeutralButton(downloadButton);
+        UiTheme.styleNeutralButton(refreshButton);
         refreshButton.addActionListener(e -> refresh());
         uploadButton.addActionListener(e -> chooseAndUpload());
         downloadButton.addActionListener(e -> chooseAndDownload());
-        actions.add(refreshButton);
         actions.add(uploadButton);
         actions.add(downloadButton);
-        header.add(actions, BorderLayout.SOUTH);
-        add(header, BorderLayout.NORTH);
+        actions.add(refreshButton);
+        headerCard.add(actions, BorderLayout.SOUTH);
+        add(headerCard, BorderLayout.NORTH);
 
+        // Files card
+        JPanel filesCard = UiTheme.createCardPanel(new BorderLayout(0, 0), 10, 12);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setFillsViewportHeight(true);
         table.setAutoCreateRowSorter(true);
+        table.setRowHeight(36);
+        table.setShowVerticalLines(false);
+        table.setShowHorizontalLines(true);
+        table.setGridColor(UiTheme.BORDER_LIGHT);
+        table.setIntercellSpacing(new Dimension(0, 1));
+        table.setSelectionBackground(UiTheme.SELECTED_BLUE);
+        table.setSelectionForeground(UiTheme.TEXT_PRIMARY);
+        table.getTableHeader().setReorderingAllowed(false);
+        table.getTableHeader().setFont(table.getTableHeader().getFont().deriveFont(Font.BOLD, 12f));
         table.getSelectionModel().addListSelectionListener(e -> updateControlsOnEdt());
-        table.getColumnModel().getColumn(1).setMaxWidth(110);
-        table.getColumnModel().getColumn(2).setMaxWidth(150);
-        listArea.add(new JScrollPane(table), CARD_TABLE);
+        table.getColumnModel().getColumn(0).setPreferredWidth(340);
+        table.getColumnModel().getColumn(1).setPreferredWidth(95);
+        table.getColumnModel().getColumn(1).setMaxWidth(120);
+        table.getColumnModel().getColumn(2).setPreferredWidth(145);
+        table.getColumnModel().getColumn(2).setMaxWidth(165);
+        table.getColumnModel().getColumn(3).setPreferredWidth(145);
+        DefaultTableCellRenderer fileRenderer = new DefaultTableCellRenderer() {
+            @Override
+            public Component getTableCellRendererComponent(
+                    JTable tbl, Object value, boolean isSelected, boolean hasFocus, int row, int column
+            ) {
+                JLabel cell = (JLabel) super.getTableCellRendererComponent(
+                        tbl, value, isSelected, hasFocus, row, column);
+                String text = value == null ? "" : String.valueOf(value);
+                cell.setBorder(BorderFactory.createEmptyBorder(0, 10, 0, 10));
+                cell.setIcon(null);
+                if (!isSelected) {
+                    cell.setBackground(row % 2 == 0 ? UiTheme.SURFACE_WHITE : UiTheme.SURFACE_SUBTLE);
+                    cell.setForeground(UiTheme.TEXT_PRIMARY);
+                }
+                int modelCol = tbl.convertColumnIndexToModel(column);
+                int modelRow = tbl.convertRowIndexToModel(row);
+                if (modelCol == 0) {
+                    cell.setIcon(UiTheme.fileBadgeIcon(text));
+                    cell.setIconTextGap(9);
+                    cell.setFont(cell.getFont().deriveFont(Font.BOLD, 13f));
+                    cell.setHorizontalAlignment(SwingConstants.LEFT);
+                    cell.setToolTipText(text);
+                } else if (modelCol == 1) {
+                    cell.setFont(cell.getFont().deriveFont(Font.PLAIN, 12f));
+                    cell.setHorizontalAlignment(SwingConstants.RIGHT);
+                    if (!isSelected) {
+                        cell.setForeground(UiTheme.TEXT_SECONDARY);
+                    }
+                    cell.setToolTipText(text);
+                } else if (modelCol == 2) {
+                    cell.setFont(cell.getFont().deriveFont(Font.PLAIN, 12f));
+                    cell.setHorizontalAlignment(SwingConstants.LEFT);
+                    if (!isSelected) {
+                        cell.setForeground(UiTheme.TEXT_SECONDARY);
+                    }
+                    cell.setToolTipText(text);
+                } else {
+                    cell.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+                    cell.setHorizontalAlignment(SwingConstants.LEFT);
+                    if (!isSelected) {
+                        cell.setForeground(UiTheme.TEXT_MUTED);
+                    }
+                    if (modelRow >= 0 && modelRow < tableModel.getRowCount()) {
+                        cell.setToolTipText("SHA-256: " + tableModel.recordAt(modelRow).sha256());
+                    }
+                }
+                return cell;
+            }
+        };
+        for (int c = 0; c < table.getColumnCount(); c++) {
+            table.getColumnModel().getColumn(c).setCellRenderer(fileRenderer);
+        }
+
+        JScrollPane tableScroll = new JScrollPane(table);
+        UiTheme.styleScrollPane(tableScroll);
+        listArea.setOpaque(false);
+        listArea.add(tableScroll, CARD_TABLE);
         listArea.add(centeredMessage("No files have been shared in this room yet. Use Upload… to share one."), CARD_EMPTY);
         listArea.add(centeredMessage("Join a room to see and share its files."), CARD_DETACHED);
-        add(listArea, BorderLayout.CENTER);
+        filesCard.add(listArea, BorderLayout.CENTER);
+        add(filesCard, BorderLayout.CENTER);
 
+        // Transfers card
+        JPanel transfersCard = UiTheme.createCardPanel(new BorderLayout(0, 6), 10, 14);
+        transfersCard.add(UiTheme.sectionTitle("Transfers"), BorderLayout.NORTH);
         transfersBox.setLayout(new BoxLayout(transfersBox, BoxLayout.Y_AXIS));
+        transfersBox.setBackground(UiTheme.SURFACE_WHITE);
         JScrollPane transfersScroll = new JScrollPane(transfersBox);
-        transfersScroll.setBorder(BorderFactory.createTitledBorder("Transfers"));
-        transfersScroll.setPreferredSize(new Dimension(200, 130));
-        JPanel south = new JPanel(new BorderLayout(4, 4));
-        south.add(transfersScroll, BorderLayout.CENTER);
+        UiTheme.styleScrollPane(transfersScroll);
+        transfersScroll.setPreferredSize(new Dimension(200, 124));
+        transfersCard.add(transfersScroll, BorderLayout.CENTER);
         statusLabel.setForeground(SUBTLE_COLOR);
-        south.add(statusLabel, BorderLayout.SOUTH);
-        add(south, BorderLayout.SOUTH);
+        statusLabel.setFont(statusLabel.getFont().deriveFont(Font.PLAIN, 12f));
+        transfersCard.add(statusLabel, BorderLayout.SOUTH);
+        add(transfersCard, BorderLayout.SOUTH);
 
         showDetachedOnEdt();
     }
 
     private static JPanel centeredMessage(String text) {
         JPanel panel = new JPanel(new BorderLayout());
+        panel.setBackground(UiTheme.SURFACE_WHITE);
         JLabel label = new JLabel(text, SwingConstants.CENTER);
         label.setForeground(SUBTLE_COLOR);
+        label.setFont(label.getFont().deriveFont(Font.PLAIN, 13f));
         panel.add(label, BorderLayout.CENTER);
         return panel;
     }
@@ -646,9 +738,17 @@ public final class SharedFilesPanel extends JPanel {
             this.name = name;
             this.generation = generation;
             JLabel title = new JLabel(direction + ": " + name);
+            title.setFont(title.getFont().deriveFont(Font.BOLD, 12f));
+            title.setForeground(UiTheme.TEXT_PRIMARY);
+            title.setIcon(UiTheme.fileBadgeIcon(name));
+            title.setIconTextGap(7);
             bar.setStringPainted(true);
             bar.setString("0%");
+            bar.setForeground(UiTheme.PRIMARY_BLUE);
+            bar.setPreferredSize(new Dimension(180, 20));
             status.setForeground(SUBTLE_COLOR);
+            status.setFont(status.getFont().deriveFont(Font.PLAIN, 12f));
+            UiTheme.styleSoftDangerButton(button);
             button.addActionListener(e -> {
                 if (finished) {
                     rows.remove(this);
@@ -661,14 +761,23 @@ public final class SharedFilesPanel extends JPanel {
                     status.setText("Cancelling…");
                 }
             });
-            JPanel line = new JPanel(new BorderLayout(6, 0));
+            JPanel line = new JPanel(new BorderLayout(8, 0));
+            line.setOpaque(false);
             line.add(bar, BorderLayout.CENTER);
             line.add(button, BorderLayout.EAST);
+            panel.setBackground(UiTheme.SURFACE_SUBTLE);
+            panel.setOpaque(true);
             panel.add(title, BorderLayout.NORTH);
             panel.add(line, BorderLayout.CENTER);
             panel.add(status, BorderLayout.SOUTH);
-            panel.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
-            panel.setMaximumSize(new Dimension(Integer.MAX_VALUE, panel.getPreferredSize().height));
+            panel.setBorder(BorderFactory.createCompoundBorder(
+                    BorderFactory.createEmptyBorder(3, 4, 3, 4),
+                    BorderFactory.createCompoundBorder(
+                            new UiTheme.RoundedLineBorder(UiTheme.BORDER_LIGHT, 8),
+                            BorderFactory.createEmptyBorder(6, 10, 6, 10)
+                    )
+            ));
+            panel.setMaximumSize(new Dimension(Integer.MAX_VALUE, panel.getPreferredSize().height + 4));
         }
 
         /** Worker thread: remember the newest value and schedule at most one EDT update. */
@@ -701,10 +810,16 @@ public final class SharedFilesPanel extends JPanel {
             if (color == OK_COLOR) {
                 bar.setValue(1000);
                 bar.setString("100%");
+                bar.setForeground(OK_COLOR);
+            } else if (color == ERROR_COLOR) {
+                bar.setForeground(ERROR_COLOR);
+            } else if (color == WARN_COLOR) {
+                bar.setForeground(WARN_COLOR);
             }
             status.setText(message);
             status.setForeground(color);
             button.setText("Clear");
+            UiTheme.styleNeutralButton(button);
             button.setEnabled(true);
         }
     }

@@ -1,7 +1,8 @@
 package lk.studylink.client.ui;
 
 import java.awt.BorderLayout;
-import java.awt.Color;
+import java.awt.FlowLayout;
+import java.awt.Font;
 import java.awt.Window;
 import java.util.List;
 import java.util.Objects;
@@ -84,16 +85,23 @@ final class PrivateNoteBar extends JPanel {
         this.env = Objects.requireNonNull(env, "env must not be null");
         this.panel = Objects.requireNonNull(panel, "panel must not be null");
 
-        setBorder(BorderFactory.createCompoundBorder(
-                BorderFactory.createTitledBorder("Private message"),
-                BorderFactory.createEmptyBorder(2, 8, 4, 8)));
+        UiTheme.styleCard(this, 8, 12);
+        openButton.setIcon(UiTheme.lockIcon(14, UiTheme.PRIMARY_BLUE_HOVER));
+        openButton.setIconTextGap(7);
         openButton.getAccessibleContext().setAccessibleName("Write a private note to the host");
         openButton.setEnabled(false);
+        UiTheme.styleSoftPrimaryButton(openButton);
         openButton.addActionListener(e -> openDialog());
+
         JLabel hint = new JLabel("Only the host can read this note.");
-        hint.setForeground(new Color(80, 90, 105));
-        add(openButton, BorderLayout.LINE_START);
-        add(hint, BorderLayout.SOUTH);
+        hint.setForeground(UiTheme.TEXT_SECONDARY);
+        hint.setFont(hint.getFont().deriveFont(Font.PLAIN, 12f));
+
+        JPanel row = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        row.setOpaque(false);
+        row.add(openButton);
+        row.add(hint);
+        add(row, BorderLayout.CENTER);
     }
 
     /** Applies the current room state if it changed. Call on the EDT. */

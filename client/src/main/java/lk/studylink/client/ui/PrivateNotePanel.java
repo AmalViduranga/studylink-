@@ -74,9 +74,9 @@ public final class PrivateNotePanel extends JPanel {
 
     private static final String PRIVACY_TEXT =
             "Only the host can read this note. It is not posted to the room chat or shown to other students.";
-    private static final Color ERROR_COLOR = new Color(176, 0, 32);
-    private static final Color SUBTLE_COLOR = new Color(80, 90, 105);
-    private static final Color SUCCESS_COLOR = new Color(20, 110, 50);
+    private static final Color ERROR_COLOR = UiTheme.ERROR_RED;
+    private static final Color SUBTLE_COLOR = UiTheme.TEXT_SECONDARY;
+    private static final Color SUCCESS_COLOR = UiTheme.SUCCESS_GREEN;
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm");
 
     private final int defaultMaxBytes;
@@ -84,7 +84,7 @@ public final class PrivateNotePanel extends JPanel {
     private final AtomicBoolean disposed = new AtomicBoolean(false);
 
     private final JLabel headerLabel = new JLabel();
-    private final JTextArea textArea = new JTextArea(6, 46);
+    private final JTextArea textArea = new JTextArea(8, 48);
     private final JLabel counterLabel = new JLabel();
     private final JLabel hintLabel = new JLabel(" ");
     private final JLabel resultLabel = new JLabel(" ");
@@ -423,6 +423,12 @@ public final class PrivateNotePanel extends JPanel {
     private void showResult(String message, boolean problem) {
         resultLabel.setText("<html><body style='width:480px'>" + escapeHtml(message) + "</body></html>");
         resultLabel.setForeground(problem ? ERROR_COLOR : SUCCESS_COLOR);
+        resultLabel.setOpaque(true);
+        resultLabel.setBackground(problem ? UiTheme.ERROR_RED_SOFT : UiTheme.SUCCESS_GREEN_SOFT);
+        resultLabel.setBorder(BorderFactory.createCompoundBorder(
+                new UiTheme.RoundedLineBorder(problem ? UiTheme.ERROR_RED_BORDER : UiTheme.SUCCESS_GREEN, 8),
+                BorderFactory.createEmptyBorder(6, 10, 6, 10)
+        ));
         resultPlainText = message;
     }
 
@@ -431,39 +437,78 @@ public final class PrivateNotePanel extends JPanel {
     }
 
     private void buildLayout() {
-        setBorder(BorderFactory.createEmptyBorder(10, 12, 10, 12));
+        setLayout(new BorderLayout(0, 0));
+        setBackground(UiTheme.WORKSPACE_BG);
+
+        // Light-blue header with lock icon
+        JPanel headerBanner = new JPanel(new BorderLayout(10, 0));
+        headerBanner.setBackground(UiTheme.HEADER_LIGHT_BLUE);
+        headerBanner.setOpaque(true);
+        headerBanner.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createMatteBorder(0, 0, 1, 0, UiTheme.HEADER_BORDER),
+                BorderFactory.createEmptyBorder(12, 16, 12, 16)
+        ));
+        JLabel lockIconLabel = new JLabel(UiTheme.lockIcon(22, UiTheme.PRIMARY_BLUE));
+        headerBanner.add(lockIconLabel, BorderLayout.WEST);
 
         JPanel top = new JPanel(new GridLayout(0, 1, 2, 2));
-        headerLabel.setFont(headerLabel.getFont().deriveFont(Font.BOLD));
+        top.setOpaque(false);
+        headerLabel.setFont(headerLabel.getFont().deriveFont(Font.BOLD, 14f));
+        headerLabel.setForeground(UiTheme.TEXT_PRIMARY);
         JLabel privacyLabel = new JLabel(PRIVACY_TEXT);
-        privacyLabel.setForeground(SUBTLE_COLOR);
+        privacyLabel.setFont(privacyLabel.getFont().deriveFont(Font.PLAIN, 12f));
+        privacyLabel.setForeground(UiTheme.TEXT_SECONDARY);
         top.add(headerLabel);
         top.add(privacyLabel);
-        add(top, BorderLayout.NORTH);
+        headerBanner.add(top, BorderLayout.CENTER);
+        add(headerBanner, BorderLayout.NORTH);
+
+        // Body with larger editor, counter/hint, result banner, and action buttons
+        JPanel body = new JPanel(new BorderLayout(0, 10));
+        body.setBackground(UiTheme.WORKSPACE_BG);
+        body.setBorder(BorderFactory.createEmptyBorder(14, 16, 14, 16));
 
         textArea.setLineWrap(true);
         textArea.setWrapStyleWord(true);
+        textArea.setFont(textArea.getFont().deriveFont(Font.PLAIN, 13f));
+        textArea.setForeground(UiTheme.TEXT_PRIMARY);
+        textArea.setBackground(UiTheme.SURFACE_WHITE);
+        textArea.setBorder(BorderFactory.createEmptyBorder(8, 10, 8, 10));
         textArea.getAccessibleContext().setAccessibleName("Private note text");
         JScrollPane scroll = new JScrollPane(textArea);
-        scroll.setPreferredSize(new Dimension(520, 150));
-        add(scroll, BorderLayout.CENTER);
+        UiTheme.styleScrollPane(scroll);
+        scroll.setPreferredSize(new Dimension(540, 180));
+        body.add(scroll, BorderLayout.CENTER);
 
-        JPanel bottom = new JPanel(new BorderLayout(6, 4));
+        JPanel bottom = new JPanel(new BorderLayout(0, 8));
+        bottom.setOpaque(false);
+
         JPanel lines = new JPanel();
+        lines.setOpaque(false);
         lines.setLayout(new BoxLayout(lines, BoxLayout.Y_AXIS));
         counterLabel.setForeground(SUBTLE_COLOR);
+        counterLabel.setFont(counterLabel.getFont().deriveFont(Font.BOLD, 12f));
+        counterLabel.setBorder(BorderFactory.createEmptyBorder(0, 0, 0, 6));
+        hintLabel.setFont(hintLabel.getFont().deriveFont(Font.PLAIN, 12f));
+        resultLabel.setOpaque(false);
+        resultLabel.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 0));
         for (JLabel line : new JLabel[]{counterLabel, hintLabel, resultLabel}) {
             line.setAlignmentX(LEFT_ALIGNMENT);
             lines.add(line);
         }
         bottom.add(lines, BorderLayout.CENTER);
 
-        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        JPanel buttons = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        buttons.setOpaque(false);
         sendButton.getAccessibleContext().setAccessibleName("Send private note to the host");
-        buttons.add(sendButton);
+        UiTheme.stylePrimaryButton(sendButton);
+        UiTheme.styleNeutralButton(closeButton);
         buttons.add(closeButton);
+        buttons.add(sendButton);
         bottom.add(buttons, BorderLayout.SOUTH);
-        add(bottom, BorderLayout.SOUTH);
+        body.add(bottom, BorderLayout.SOUTH);
+
+        add(body, BorderLayout.CENTER);
     }
 
     // ---------------------------------------------------------------------------------------------
