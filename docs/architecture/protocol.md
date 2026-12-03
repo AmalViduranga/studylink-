@@ -493,10 +493,121 @@ A connection that closes **without** any response frame (an unreadable request, 
 
 ### 3.5 Private Notes over TLS 1.3 (Port `45404` — M4 Notes)
 
-- Uses JSSE `SSLSocket` / `SSLServerSocket` restricted to **`TLSv1.3`** with certificate chain validation against `local/host-trust.p12` and hostname/IP endpoint identification against the server certificate's Subject Alternative Name (SAN).
-- Client sends a length-prefixed JSON `PRIVATE_NOTE` request containing `RoomBinding`, idempotency `requestId`, and UTF-8 `text` (`1..2,048` bytes).
-- Server verifies the room binding, stores the note in host memory (up to `100` notes per room), and returns a length-prefixed JSON receipt containing `noteId` and `requestId`. Retrying the same `(sessionId, requestId)` returns the existing receipt without duplicating the note.
-- Note bodies are **never** written to public room traffic, durable disk files, or normal console logs; the host operator inspects notes locally via the server console (`list` / `read <noteId>`).
+**Contract status:** specified and implemented by M4 (2026-12-02; server `lk.studylink.server.notes`, client `lk.studylink.client.notes`); main reviewer M2. Source requirements: SRS §5.4, §6.1 (F11, F12, F14), §6.2 (Q05), §6.3 and §6.4. In this section, **MUST**, **MUST NOT**, **SHOULD** and **MAY** are normative. Shared implementation: `lk.studylink.shared.protocol.NoteProtocol`, `NoteProtocolException` and `lk.studylink.shared.model.NoteReceipt`.
+
+#### 3.5.1 Transport security (TLS 1.3)
+
+- **TLS 1.3 only.** Both endpoints use JSSE (`SSLContext`, `SSLServerSocket`, `SSLSocket`) and enable only the `TLSv1.3` protocol (`tls.protocol`; `ConfigLoader` rejects any other value). A peer that cannot negotiate TLS 1.3 fails the handshake. There is **no plaintext fallback** and no plaintext listener on this port.
+- **Server identity.** The server loads its private key and certificate from the PKCS12 keystore `tls.serverStore` (default `local/host.p12`). The password comes from the environment variable `STUDYLINK_KEYSTORE_PASSWORD`. The demo certificate is self-signed.
+- **Client trust.** The client trusts **only** the PKCS12 truststore `tls.clientTrustStore` (default `local/host-trust.p12`; password from `STUDYLINK_TRUSTSTORE_PASSWORD`). It MUST NOT use the JVM default truststore (`cacerts`) or `SSLContext.getDefault()`, and MUST NOT install a trust manager or hostname verifier that skips validation.
+- **Endpoint identity.** Before the handshake the client sets `SSLParameters.setEndpointIdentificationAlgorithm("HTTPS")` and creates the `SSLSocket` for the **exact host string it used for the room-control connection** (`RoomClient.remoteEndpoint().getHostString()`: the discovered IPv4 literal, or the hostname or IP the student typed). The server certificate's Subject Alternative Name (SAN) MUST contain that DNS name or IP address.
+- **Verify before send.** The client completes the handshake (`startHandshake()`) before it writes any application byte. If the chain is not trusted, the identity does not match, the truststore is missing or unreadable, or the handshake fails for any other reason, the submission fails, no note byte is sent, and the client keeps the text for correction or retry (SRS §5.4, F11, Q05).
+- **Certificate naming rule (handoff to M2).** The host certificate's SAN MUST list every IPv4 address students may reach the host on (discovery yields the IP literal of the host's reply datagram), every hostname students may type, and `IP:127.0.0.1` plus `DNS:localhost` for same-machine tests. If the host's IP changes, the certificate and the distributed `host-trust.p12` MUST be regenerated. The M4 setup script `tools/prepare-demo-tls.ps1` (see `tools/README.md`) creates both stores (`server/local/host.p12` and `client/local/host-trust.p12`, which `tls.serverStore` and `tls.clientTrustStore` must then name) and prints the certificate's SHA-256 fingerprint for comparison with the host.
+- **Port.** `port.notes` (default `45404`), advertised as `ports.notesTlsTcp` in the `HELLO` response (§3.2). If the host's TLS material is missing or invalid at startup, the notes service does not start (the port refuses connections) while the other services keep running.
+
+#### 3.5.2 Connection model and framing
+
+- **One note per connection.** After the handshake the client sends exactly one `PRIVATE_NOTE` request frame and reads exactly one response frame. The server closes the connection after its response or on any error. Clients MUST NOT send a second request on the same connection.
+- **Framing.** Both frames use the §3.1 framing inside the TLS stream (`FrameCodec.writeFrame` / `FrameCodec.readFrame`, `1..16,384` bytes).
+- **No `BUSY`.** If the host cannot serve an accepted connection (worker pool full, shutdown, unreadable request), it closes the connection without a response. The client reports *host unavailable* and keeps the text, so the student can retry with the same `requestId` (§3.5.6).
+- **Only one operation.** `PRIVATE_NOTE` is the only operation on this port. There is no remote operation to list or read the inbox: any other `op` gives `UNSUPPORTED_OP` (SRS T09, T12).
+
+#### 3.5.3 `PRIVATE_NOTE` request
+
+**Request (client → server):**
+```json
+{"v":1,"id":"q-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","op":"PRIVATE_NOTE","data":{"sessionId":"s-demo","roomId":"netprog","revision":2,"requestId":"q-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","text":"Could you explain question 3 again?"}}
+```
+
+| Field | JSON type | Rule |
+| :--- | :--- | :--- |
+| `v` | number | MUST be exactly `1` (`1` and `1.0` are accepted; `"1"` and `1.0000000000000001` are not). Otherwise `UNSUPPORTED_VERSION`. |
+| `id` | string | Envelope correlation ID. MUST be non-blank and is echoed verbatim. Clients SHOULD use the same value as `data.requestId` (`NoteProtocol.buildPrivateNoteRequest` does). |
+| `op` | string | `PRIVATE_NOTE`. A blank or non-string `op` gives `BAD_REQUEST`. Any other value gives `UNSUPPORTED_OP`. |
+| `data` | object | Required. A missing, `null` or non-object `data` gives `BAD_REQUEST`. |
+| `data.sessionId`, `data.roomId`, `data.revision` | string, string, number | The student's current `RoomBinding`, with exactly the rules of §3.4.3. Malformed → `BAD_REQUEST`. The note is always stored in the binding's room; no other room field exists. |
+| `data.requestId` | string | Idempotency key chosen by the client: 1–64 characters matching `[A-Za-z0-9][A-Za-z0-9._:-]{0,63}`. Anything else gives `BAD_REQUEST`. `NoteProtocol.newRequestId()` returns `q-<random UUID>`. |
+| `data.text` | string | The note body (§3.5.4). A missing or non-string `text` gives `BAD_REQUEST`. |
+
+Unknown request fields are ignored.
+
+**Check order.** The server stops at the first failure:
+1. A readable frame with a non-blank string `id`. Otherwise the server closes the connection without a response.
+2. `v` → `UNSUPPORTED_VERSION`.
+3. `op` is a non-blank string → `BAD_REQUEST`.
+4. `data` is an object → `BAD_REQUEST`.
+5. `op` is `PRIVATE_NOTE` → `UNSUPPORTED_OP`.
+6. Binding fields → `BAD_REQUEST`.
+7. `requestId` → `BAD_REQUEST`.
+8. `text`: missing, non-string or invalid content → `BAD_REQUEST`; too long → `TOO_LARGE`.
+9. Current membership: `MembershipView.isCurrent(binding)` → `STALE_BINDING`.
+10. In one `MembershipView.executeIfCurrent(binding, …)` action: return the existing receipt for `(sessionId, requestId)` if there is one; otherwise reject with `INBOX_FULL` if the room is full; otherwise insert the note. If the binding stopped being current in the meantime → `STALE_BINDING`.
+
+Steps 1–8 are `NoteProtocol.parseRequest`. Steps 9–10 belong to the server.
+
+#### 3.5.4 Note text rules
+
+- **Size:** `1..limits.maxNoteTextBytes` (default `2,048`) **UTF-8 bytes**, measured on the encoded text, not in characters. For example, 682 Sinhala letters (3 bytes each) plus two ASCII letters is exactly 2,048 bytes; one more byte gives `TOO_LARGE`.
+- **Not blank:** empty or whitespace-only text (`String.isBlank()`) gives `BAD_REQUEST`.
+- **Control characters:** only tab (`U+0009`), line feed (`U+000A`) and carriage return (`U+000D`) are allowed. Any other ISO control character (`U+0000–U+001F`, `U+007F–U+009F`, including NUL and ESC) gives `BAD_REQUEST`. This is stricter than chat, so that a note cannot inject terminal escape sequences into the host console when the host reads it.
+- **Unpaired UTF-16 surrogates** (possible through JSON `\uD800` escapes) give `BAD_REQUEST`.
+- Content rules are checked before size, so invalid text gives `BAD_REQUEST` whatever its length.
+- The text is stored verbatim, without trimming or normalisation.
+- Clients apply the same rules before connecting (`NoteProtocol.validateNoteText`) and can show the byte count (`NoteProtocol.utf8ByteLength`).
+
+#### 3.5.5 Receipt (success response)
+
+```json
+{"v":1,"id":"q-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","ok":true,"data":{"noteId":"n-7f3a9c2e41b0","requestId":"q-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","roomId":"netprog","acceptedAtEpochMs":1764590000000}}
+```
+
+| Field | JSON type | Rule |
+| :--- | :--- | :--- |
+| `noteId` | string | Server-generated: `n-` followed by 12 lowercase hexadecimal characters (48 random bits from `SecureRandom`). IDs are not sequential. Before inserting a note the server checks that the new ID is not already in the inbox and generates another one if it is, so note IDs are unique for the server's lifetime. |
+| `requestId` | string | Echo of `data.requestId`. |
+| `roomId` | string | Room of the binding the note was accepted for. |
+| `acceptedAtEpochMs` | number | Host wall-clock time (ms since the Unix epoch) when the note entered the inbox. |
+
+- The receipt **never contains the note text** (`NoteReceipt` has no text field).
+- A `noteId` confirms delivery to the host's inbox. It does not mean the host has read the note.
+- Clients MUST check that the envelope `id` and `data.requestId` match the request (`NoteProtocol.parseReceiptResponse`) and MUST ignore unknown `data` fields.
+- **Old binding.** If the student left or switched rooms while a submission was in progress, the client discards the late receipt or error for the old binding before changing the UI (SRS §6.4).
+
+#### 3.5.6 Idempotency, membership and the inbox limit
+
+- **Key.** The server de-duplicates on `(sessionId, requestId)`. A client generates a new `requestId` for every new note and reuses it for every retry of that note (lost receipt, timeout, closed connection, *host unavailable*).
+- **Membership first.** Every request, including a retry, must carry a binding that is current at steps 9 and 10 of §3.5.3. A retry after the student left, switched or re-joined a room, or after the session expired, gets `STALE_BINDING`, **even if the original attempt succeeded**. The duplicate lookup and the insert run together in one `executeIfCurrent` action, so a note is never committed for a room the student left while the request was processed. This keeps F12 (a retry from the same session and binding returns the original receipt) consistent with §6.4 (every service checks the current binding) and with the client rule above, under which a receipt for an old binding is discarded anyway. After `STALE_BINDING`, sending the note from the new room is a **new** note with a new `requestId`.
+- **Duplicate.** If the key is already in the inbox, the server returns the **original receipt unchanged** (same `noteId`, `roomId` and `acceptedAtEpochMs`) and stores nothing. The retry's text is ignored, even if it differs.
+- **Inbox limit.** At most `limits.maxInboxNotesPerRoom` (default `100`) notes per room. A **new** note for a full room gets `INBOX_FULL`. A duplicate still gets its original receipt. v1 has no delete operation.
+- **Memory only.** The inbox and the duplicate index live only in host memory. A server restart clears both (F14). Sessions from before the restart are no longer current, so old retries get `STALE_BINDING`.
+
+#### 3.5.7 Error codes used on port `45404`
+
+| Code | Returned when | Client may retry? |
+| :--- | :--- | :--- |
+| `BAD_REQUEST` | Malformed request: blank `op`, missing or non-object `data`, malformed binding or `requestId`, missing or non-string `text`, blank text, a forbidden control character or an unpaired surrogate. | No. The student corrects the text, which is kept. |
+| `UNSUPPORTED_VERSION` | `v` is missing or not exactly `1`. | No. |
+| `UNSUPPORTED_OP` | `op` is not `PRIVATE_NOTE`, including any attempt to list or read the inbox. | No. |
+| `TOO_LARGE` | The text is longer than `limits.maxNoteTextBytes` (2,048) UTF-8 bytes. | No, not with the same text. |
+| `STALE_BINDING` | The binding is not current (step 9 or 10). | Only as a new note, with a new `requestId`, from a current binding. |
+| `INBOX_FULL` | The binding's room already holds `limits.maxInboxNotesPerRoom` (100) notes. | No. The inbox is cleared only by a server restart. |
+
+Error responses use the common envelope, echo the envelope `id`, and never contain the note text. Clients MUST branch on `error.code` only. Example:
+```json
+{"v":1,"id":"q-3f2a9c4e-8b1d-4c7a-9e2f-0a1b2c3d4e5f","ok":false,"error":{"code":"INBOX_FULL","message":"The host's private-note inbox for this room is full"}}
+```
+A TLS failure, or a connection that closes without a response, is a failed submission (*host identity not verified* or *host unavailable*). The client keeps the text.
+
+#### 3.5.8 Timeouts
+
+- **Server:** a per-read inactivity timeout (`SO_TIMEOUT`, implementation default `15 s`, as on `45403`) covers the TLS handshake and the request frame. On expiry the server closes the connection without a response.
+- **Client** (recommended values, not part of the wire contract): connect timeout about `3 s` (as `RoomClient`); handshake and response timeout about `10 s`. A timeout is a failed submission: the text is kept, and a retry reuses the same `requestId`.
+
+#### 3.5.9 Privacy and host inbox access (not part of the wire contract)
+
+- Note bodies are **never** written to public room traffic (chat, presence, file list), durable files, test evidence or ordinary logs. Logs MAY contain metadata only: `noteId`, `requestId`, room, byte count and error code. Code MUST NOT log request frames (their `JsonObject.toString()` contains the text); `PrivateNoteRequest.toString()` hides the text.
+- JSSE debug output (`-Djavax.net.debug`) MUST NOT be enabled for the demo or tests, because it prints decrypted application data.
+- Only the operator at the host reads notes, from the local server console: `list` shows note IDs, rooms, times and sizes without bodies, and `read <noteId>` shows one body. The console has no network interface.
 
 ### 3.6 Live Room Chat over Java NIO (Port `45402` — M5 Chat)
 

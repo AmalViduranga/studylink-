@@ -56,6 +56,7 @@ public final class StarterFrame extends JFrame {
     private final PresenceRosterPanel presenceRosterPanel;
     private final SharedFilesPanel sharedFilesPanel;
     private final SharedFilesRoomSync sharedFilesSync;
+    private final PrivateNoteBar privateNoteBar;
     private final JTabbedPane tabs;
     private final Timer presenceSyncTimer;
     private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
@@ -125,12 +126,20 @@ public final class StarterFrame extends JFrame {
                 () -> roomLifecyclePanel.isConnectedInUi() ? roomLifecyclePanel.currentBinding() : java.util.Optional.empty(),
                 roomLifecyclePanel::listedRooms
         );
+        // M4: the "Private note to host…" strip follows the joined room through the same timer (no extra timer).
+        this.privateNoteBar = new PrivateNoteBar(
+                roomClient,
+                config,
+                () -> roomLifecyclePanel.isConnectedInUi() ? roomLifecyclePanel.currentBinding() : java.util.Optional.empty(),
+                roomLifecyclePanel::listedRooms
+        );
         this.presenceSyncTimer = new Timer(250, e -> {
             if (cleanedUp.get()) {
                 return;
             }
             syncPresenceWithRoomState(config, roomClient);
             sharedFilesSync.sync();
+            privateNoteBar.sync();
         });
         this.presenceSyncTimer.start();
 
@@ -163,6 +172,7 @@ public final class StarterFrame extends JFrame {
         JPanel topWorkspace = new JPanel(new BorderLayout(8, 8));
         topWorkspace.add(discoveryConnectionPanel, BorderLayout.NORTH);
         topWorkspace.add(roomLifecyclePanel, BorderLayout.CENTER);
+        topWorkspace.add(privateNoteBar, BorderLayout.SOUTH);
 
         JPanel chatContainer = new JPanel(new BorderLayout());
         chatContainer.setBorder(BorderFactory.createTitledBorder("4. Live Room Chat (Java NIO — M5)"));
@@ -245,6 +255,11 @@ public final class StarterFrame extends JFrame {
         return sharedFilesSync;
     }
 
+    /** Package-private: Member 4's "Private note to host…" strip. */
+    PrivateNoteBar privateNoteBar() {
+        return privateNoteBar;
+    }
+
     /** Package-private: titles of the window's tabs, in order. */
     java.util.List<String> tabTitles() {
         java.util.List<String> titles = new java.util.ArrayList<>();
@@ -298,7 +313,11 @@ public final class StarterFrame extends JFrame {
                         try {
                             chatPanel.dispose();
                         } finally {
-                            sharedFilesPanel.dispose(); // cancels transfers and listings, stops its threads
+                            try {
+                                sharedFilesPanel.dispose(); // cancels transfers and listings, stops its threads
+                            } finally {
+                                privateNoteBar.dispose(); // M4: stops the note thread, disposes the dialog
+                            }
                         }
                     }
                 }
