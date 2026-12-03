@@ -6,6 +6,7 @@ import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
+import java.awt.event.HierarchyEvent;
 import java.awt.event.KeyEvent;
 import java.io.File;
 import java.lang.reflect.InvocationTargetException;
@@ -26,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import javax.swing.BorderFactory;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
@@ -39,6 +41,7 @@ import javax.swing.JTable;
 import javax.swing.ListSelectionModel;
 import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
+import javax.swing.Timer;
 import javax.swing.filechooser.FileNameExtensionFilter;
 import javax.swing.table.AbstractTableModel;
 import lk.studylink.client.files.FileClient;
@@ -68,10 +71,21 @@ import lk.studylink.shared.protocol.FileProtocol;
  *   <li>Each attach, detach or dispose starts a new <em>generation</em>. Results of an older
  *       generation never touch the table or status line, and its transfers are cancelled.</li>
  * </ul>
+ *
+ * <h2>Automatic refresh</h2>
+ * While attached to a room and visible (the Shared Files tab is selected), a Swing timer re-lists the
+ * room about every {@value #AUTO_REFRESH_INTERVAL_MS} ms through the same {@link FileClient#list}
+ * request as the Refresh button, on the same list thread. A poll is skipped while any listing (manual
+ * or automatic) is still in flight, so polls never overlap. Polls are quiet: they never show
+ * "Loading…", never disable Refresh, leave the table untouched when the list is unchanged, and ignore
+ * failures (the next tick retries). They never touch transfers.
  */
 public final class SharedFilesPanel extends JPanel {
 
     static final int TRANSFER_THREADS = 2;
+
+    /** Period of the automatic file-list refresh. */
+    static final int AUTO_REFRESH_INTERVAL_MS = 3_000;
 
     private static final Color SUBTLE_COLOR = new Color(85, 95, 110);
     private static final Color OK_COLOR = new Color(22, 115, 58);
@@ -111,8 +125,32 @@ public final class SharedFilesPanel extends JPanel {
     private final JPanel transfersBox = new JPanel();
     private final List<TransferRow> rows = new ArrayList<>();
     private boolean refreshing;
+    /** True while the status line shows the outcome of a listing (count or list error), not a transfer note. */
+    private boolean statusFromListing;
+
+    // Automatic refresh.
+    private final int pollIntervalMs;
+    private final BooleanSupplier pollAllowed;
+    private final AtomicBoolean pollInFlight = new AtomicBoolean(false);
+    private Timer pollTimer; // EDT-confined
 
     public SharedFilesPanel() {
+        this(AUTO_REFRESH_INTERVAL_MS, null);
+    }
+
+    /**
+     * Test seam.
+     *
+     * @param pollIntervalMs automatic refresh period
+     * @param pollAllowed    EDT check for whether a poll may run now; {@code null} means "the panel is
+     *                       showing" ({@link #isShowing()}), i.e. its tab is selected in a visible window
+     */
+    SharedFilesPanel(int pollIntervalMs, BooleanSupplier pollAllowed) {
+        if (pollIntervalMs < 1) {
+            throw new IllegalArgumentException("pollIntervalMs must be >= 1");
+        }
+        this.pollIntervalMs = pollIntervalMs;
+        this.pollAllowed = (pollAllowed != null) ? pollAllowed : this::isShowing;
         this.listExecutor = daemonPool(1, "studylink-files-ui-list");
         this.transferExecutor = daemonPool(TRANSFER_THREADS, "studylink-files-ui-transfer");
         runOnEdt(this::initializeLayout);
@@ -156,7 +194,10 @@ public final class SharedFilesPanel extends JPanel {
         if (binding.equals(activeBinding)) {
             activeClient = fileClient; // same room and revision: nothing to cancel
             String sameTitle = title;
-            runOnEdt(() -> titleLabel.setText("Shared files — " + sameTitle));
+            runOnEdt(() -> {
+                titleLabel.setText("Shared files — " + sameTitle);
+                startPollingOnEdt();
+            });
             refresh();
             return;
         }
@@ -171,6 +212,7 @@ public final class SharedFilesPanel extends JPanel {
             listCards.show(listArea, CARD_EMPTY);
             setStatusOnEdt(" ", SUBTLE_COLOR);
             updateControlsOnEdt();
+            startPollingOnEdt();
         });
         refresh();
     }
@@ -185,6 +227,7 @@ public final class SharedFilesPanel extends JPanel {
         activeClient = null;
         activeBinding = null;
         runOnEdt(() -> {
+            stopPollingOnEdt();
             cancelAllTransfersOnEdt("Cancelled: you left the room");
             showDetachedOnEdt();
         });
@@ -250,6 +293,7 @@ public final class SharedFilesPanel extends JPanel {
                                 }
                             } else {
                                 setStatusOnEdt(describe(error), colorFor(error));
+                                statusFromListing = true;
                             }
                             updateControlsOnEdt();
                         }
@@ -271,6 +315,104 @@ public final class SharedFilesPanel extends JPanel {
         }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Automatic refresh (EDT)
+    // ---------------------------------------------------------------------------------------------
+
+    private void startPollingOnEdt() {
+        if (pollTimer != null && !disposed.get() && !pollTimer.isRunning()) {
+            pollTimer.start();
+        }
+    }
+
+    private void stopPollingOnEdt() {
+        if (pollTimer != null) {
+            pollTimer.stop();
+        }
+    }
+
+    /**
+     * One automatic refresh (EDT). Skipped unless attached and visible, and while any listing is still
+     * in flight. Reuses {@link FileClient#list} on the list thread; the result is applied only if it is
+     * still for the current room ({@code generation}) and no newer listing started ({@code refreshSequence}).
+     */
+    void pollOnEdt() {
+        FileClient client = activeClient;
+        RoomBinding binding = activeBinding;
+        if (disposed.get() || client == null || binding == null || refreshing || !pollAllowed.getAsBoolean()) {
+            return;
+        }
+        if (!pendingLists.isEmpty() || !pollInFlight.compareAndSet(false, true)) {
+            return; // the previous listing has not finished: never overlap
+        }
+        long gen = generation.get();
+        long seq = refreshSequence.incrementAndGet();
+        TransferCancellation listCancellation = new TransferCancellation();
+        pendingLists.add(listCancellation);
+        try {
+            listExecutor.execute(() -> {
+                lastNetworkWorkOffEdt.set(!SwingUtilities.isEventDispatchThread());
+                List<FileRecord> files = null;
+                try {
+                    files = client.list(binding, listCancellation);
+                } catch (FileTransferException | RuntimeException quiet) {
+                    // A temporary failure is not shown; the next tick retries. Leaving the room or a
+                    // disconnect is handled by the room sync, which detaches the panel.
+                } finally {
+                    pendingLists.remove(listCancellation);
+                }
+                List<FileRecord> result = files;
+                SwingUtilities.invokeLater(() -> {
+                    try {
+                        recordUiThread();
+                        if (result != null && isCurrent(gen) && seq == refreshSequence.get()) {
+                            applyPolledFilesOnEdt(result);
+                        }
+                    } finally {
+                        pollInFlight.set(false);
+                    }
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException disposedMeanwhile) {
+            pendingLists.remove(listCancellation);
+            pollInFlight.set(false);
+        }
+    }
+
+    /** Applies a polled list without disturbing the user: no change means no table event at all. */
+    private void applyPolledFilesOnEdt(List<FileRecord> files) {
+        if (files.equals(tableModel.files())) {
+            if (statusFromListing && !statusLabel.getText().equals(countText(files))) {
+                showFilesOnEdt(files); // e.g. an earlier list error has cleared
+            }
+            return;
+        }
+        String selectedId = null;
+        int viewRow = table.getSelectedRow();
+        if (viewRow >= 0) {
+            selectedId = tableModel.recordAt(table.convertRowIndexToModel(viewRow)).fileId();
+        }
+        if (statusFromListing) {
+            showFilesOnEdt(files);
+        } else {
+            // Keep a transfer note (for example an uncertain-upload warning) visible.
+            tableModel.setFiles(files);
+            listCards.show(listArea, files.isEmpty() ? CARD_EMPTY : CARD_TABLE);
+        }
+        if (selectedId != null) {
+            for (int i = 0; i < files.size(); i++) {
+                if (files.get(i).fileId().equals(selectedId)) {
+                    int restored = table.convertRowIndexToView(i);
+                    if (restored >= 0) {
+                        table.setRowSelectionInterval(restored, restored);
+                    }
+                    break;
+                }
+            }
+        }
+        updateControlsOnEdt();
+    }
+
     /** Cancels every transfer, stops the background threads and ignores all later results. Idempotent. */
     public void dispose() {
         if (!disposed.compareAndSet(false, true)) {
@@ -281,6 +423,7 @@ public final class SharedFilesPanel extends JPanel {
         activeClient = null;
         activeBinding = null;
         runOnEdt(() -> {
+            stopPollingOnEdt();
             cancelAllTransfersOnEdt("Cancelled");
             showDetachedOnEdt();
         });
@@ -484,13 +627,16 @@ public final class SharedFilesPanel extends JPanel {
 
     private void showFilesOnEdt(List<FileRecord> files) {
         tableModel.setFiles(files);
+        listCards.show(listArea, files.isEmpty() ? CARD_EMPTY : CARD_TABLE);
+        setStatusOnEdt(countText(files), SUBTLE_COLOR);
+        statusFromListing = true;
+    }
+
+    private static String countText(List<FileRecord> files) {
         if (files.isEmpty()) {
-            listCards.show(listArea, CARD_EMPTY);
-            setStatusOnEdt("No files have been shared in this room yet.", SUBTLE_COLOR);
-        } else {
-            listCards.show(listArea, CARD_TABLE);
-            setStatusOnEdt(files.size() + (files.size() == 1 ? " file" : " files") + " in this room", SUBTLE_COLOR);
+            return "No files have been shared in this room yet.";
         }
+        return files.size() + (files.size() == 1 ? " file" : " files") + " in this room";
     }
 
     private void showDetachedOnEdt() {
@@ -514,6 +660,7 @@ public final class SharedFilesPanel extends JPanel {
     private void setStatusOnEdt(String text, Color color) {
         statusLabel.setText(text);
         statusLabel.setForeground(color);
+        statusFromListing = false;
     }
 
     private void updateControlsOnEdt() {
@@ -573,6 +720,15 @@ public final class SharedFilesPanel extends JPanel {
         statusLabel.setForeground(SUBTLE_COLOR);
         south.add(statusLabel, BorderLayout.SOUTH);
         add(south, BorderLayout.SOUTH);
+
+        pollTimer = new Timer(pollIntervalMs, e -> pollOnEdt());
+        pollTimer.setRepeats(true);
+        // Selecting the tab again refreshes at once instead of waiting for the next tick.
+        addHierarchyListener(e -> {
+            if ((e.getChangeFlags() & HierarchyEvent.SHOWING_CHANGED) != 0 && isShowing()) {
+                pollOnEdt();
+            }
+        });
 
         showDetachedOnEdt();
     }
@@ -829,6 +985,11 @@ public final class SharedFilesPanel extends JPanel {
         if (!rows.isEmpty()) {
             rows.get(rows.size() - 1).button.doClick();
         }
+    }
+
+    /** Whether the automatic-refresh timer is running (EDT). */
+    boolean pollingActive() {
+        return pollTimer != null && pollTimer.isRunning();
     }
 
     boolean lastNetworkWorkRanOffEdt() {

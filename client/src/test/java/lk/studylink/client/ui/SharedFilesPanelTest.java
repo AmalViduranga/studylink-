@@ -520,6 +520,208 @@ class SharedFilesPanelTest {
         assertFalse(onEdt(() -> panel.uploadButton().isEnabled()));
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Automatic refresh (polling)
+    // ---------------------------------------------------------------------------------------------
+
+    private SharedFilesPanel pollingPanel(int intervalMs, BooleanSupplier allowed) throws Exception {
+        SharedFilesPanel p = onEdt(() -> new SharedFilesPanel(intervalMs, allowed));
+        closeables.add(p::dispose);
+        return p;
+    }
+
+    private static List<FileRecord> listed(SharedFilesPanel p) {
+        try {
+            return onEdt(p::listedFiles);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static long countOps(FakeServer fake, String op) {
+        return fake.ops.stream().filter(op::equals).count();
+    }
+
+    @Test
+    void defaultIntervalIsAboutThreeSecondsAndAHiddenPanelNeverPolls() throws Exception {
+        assertEquals(3_000, SharedFilesPanel.AUTO_REFRESH_INTERVAL_MS);
+        FakeServer fake = new FakeServer((f, req, in, out) ->
+                send(out, FileProtocol.buildListResponse(req.get("id").getAsString(), "netprog", List.of())));
+        // The default panel polls only while it is showing; in a headless test it never is.
+        SharedFilesPanel hidden = pollingPanel(30, null);
+        hidden.attachRoom(fake.client(), new RoomBinding("s-demo", "netprog", 1L));
+        waitUntil(() -> countOps(fake, "FILE_LIST") == 1, "the attach listing");
+        assertTrue(onEdt(hidden::pollingActive), "the timer runs while attached");
+        Thread.sleep(400);
+        assertEquals(1, countOps(fake, "FILE_LIST"), "no polls while the tab is not visible");
+    }
+
+    @Test
+    void filesUploadedByAnotherClientAppearWithoutPressingRefresh() throws Exception {
+        SharedFilesPanel watcher = pollingPanel(100, () -> true);
+        RoomBinding amal = join("Amal", "netprog");
+        watcher.attachRoom(realClient(amal), amal);
+        waitUntil(() -> "No files have been shared in this room yet.".equals(statusOf(watcher)), "initial empty list");
+
+        // Another student (another client and session) uploads over the real file service.
+        RoomBinding nimal = join("Nimal", "netprog");
+        byte[] content = random(300_000, 9);
+        Path source = Files.write(tempDir.resolve("shared by nimal.pdf"), content);
+        FileRecord committed = realClient(nimal).upload(nimal, source);
+
+        waitUntil(() -> listed(watcher).equals(List.of(committed)), "the new file appears by polling");
+        assertEquals("1 file in this room", statusOf(watcher));
+        assertTrue(watcher.lastNetworkWorkRanOffEdt(), "polling runs off the EDT");
+        assertTrue(watcher.lastUiUpdateRanOnEdt(), "polled results are applied on the EDT");
+
+        // Transfers keep working while polling is running (a poll never touches them).
+        await(watcher.startUpload(Files.write(tempDir.resolve("mine.txt"), random(200_000, 10))));
+        assertEquals("Uploaded \"mine.txt\"", onEdt(() -> watcher.transferSnapshot().get(0))[2]);
+        Path target = tempDir.resolve("copy.pdf");
+        await(watcher.startDownload(committed, target));
+        String[] download = onEdt(() -> watcher.transferSnapshot().get(0));
+        assertEquals("true", download[3]);
+        assertTrue(download[2].startsWith("Saved"), download[2]);
+        assertArrayEquals(content, Files.readAllBytes(target));
+        waitUntil(() -> listed(watcher).size() == 2, "both files listed");
+    }
+
+    private static String statusOf(SharedFilesPanel p) {
+        try {
+            return onEdt(p::statusText);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test
+    void pollsNeverOverlapAndUnchangedListsCauseNoTableUpdates() throws Exception {
+        FileRecord fixed = new FileRecord(FileTransferRules.newFileId(), "same.txt", 1, sha(new byte[1]), 1L);
+        java.util.concurrent.atomic.AtomicInteger inFlight = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicInteger maxInFlight = new java.util.concurrent.atomic.AtomicInteger();
+        FakeServer slow = new FakeServer((f, req, in, out) -> {
+            maxInFlight.accumulateAndGet(inFlight.incrementAndGet(), Math::max);
+            try {
+                Thread.sleep(250); // each listing takes much longer than the 20 ms poll interval
+                send(out, FileProtocol.buildListResponse(req.get("id").getAsString(), "netprog", List.of(fixed)));
+            } finally {
+                inFlight.decrementAndGet();
+            }
+        });
+        SharedFilesPanel p = pollingPanel(20, () -> true);
+        p.attachRoom(slow.client(), new RoomBinding("s-demo", "netprog", 1L));
+        waitUntil(() -> listed(p).equals(List.of(fixed)), "first listing");
+
+        java.util.concurrent.atomic.AtomicInteger tableEvents = new java.util.concurrent.atomic.AtomicInteger();
+        onEdt(() -> {
+            p.table().setRowSelectionInterval(0, 0);
+            p.table().getModel().addTableModelListener(e -> tableEvents.incrementAndGet());
+            return null;
+        });
+        long before = countOps(slow, "FILE_LIST");
+        waitUntil(() -> countOps(slow, "FILE_LIST") >= before + 4, "several polls");
+        assertEquals(1, maxInFlight.get(), "a poll never starts while the previous listing is running");
+        assertEquals(0, tableEvents.get(), "an unchanged list does not touch the table");
+        assertEquals(0, onEdt(() -> p.table().getSelectedRow()), "the selection survives polling");
+    }
+
+    @Test
+    void temporaryPollFailuresAreQuietAndALaterPollRecovers() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicBoolean healthy = new java.util.concurrent.atomic.AtomicBoolean(false);
+        FileRecord later = new FileRecord(FileTransferRules.newFileId(), "later.txt", 1, sha(new byte[1]), 1L);
+        FakeServer flaky = new FakeServer((f, req, in, out) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                send(out, FileProtocol.buildListResponse(req.get("id").getAsString(), "netprog", List.of()));
+            } else if (healthy.get()) {
+                send(out, FileProtocol.buildListResponse(req.get("id").getAsString(), "netprog", List.of(later)));
+            }
+            // otherwise: close without answering, like a dropped connection
+        });
+        SharedFilesPanel p = pollingPanel(30, () -> true);
+        p.attachRoom(flaky.client(), new RoomBinding("s-demo", "netprog", 1L));
+        waitUntil(() -> calls.get() >= 5, "several failed polls");
+        flushEdt();
+        assertEquals("No files have been shared in this room yet.", onEdt(p::statusText), "failed polls are not shown");
+        assertTrue(onEdt(() -> p.refreshButton().isEnabled()), "polls never disable Refresh");
+
+        healthy.set(true);
+        waitUntil(() -> listed(p).equals(List.of(later)), "a later poll recovers");
+        assertEquals("1 file in this room", onEdt(p::statusText));
+    }
+
+    @Test
+    void pollingStopsOnDetachAndDisposeAndResumesOnAttach() throws Exception {
+        FakeServer fake = new FakeServer((f, req, in, out) ->
+                send(out, FileProtocol.buildListResponse(req.get("id").getAsString(), "netprog", List.of())));
+        SharedFilesPanel p = pollingPanel(30, () -> true);
+        RoomBinding b = new RoomBinding("s-demo", "netprog", 1L);
+        p.attachRoom(fake.client(), b);
+        waitUntil(() -> countOps(fake, "FILE_LIST") >= 4, "polling while attached");
+
+        p.detachRoom();
+        flushEdt();
+        assertFalse(onEdt(p::pollingActive));
+        Thread.sleep(150); // let a request that was already on its way finish
+        long afterDetach = countOps(fake, "FILE_LIST");
+        Thread.sleep(400);
+        assertEquals(afterDetach, countOps(fake, "FILE_LIST"), "no polls after leaving the room");
+
+        p.attachRoom(fake.client(), b);
+        waitUntil(() -> countOps(fake, "FILE_LIST") >= afterDetach + 3, "polling resumes after rejoining");
+
+        p.dispose();
+        flushEdt();
+        assertFalse(onEdt(p::pollingActive));
+        assertTrue(p.awaitExecutorsTerminated(10, TimeUnit.SECONDS));
+        long afterDispose = countOps(fake, "FILE_LIST");
+        Thread.sleep(400);
+        assertEquals(afterDispose, countOps(fake, "FILE_LIST"), "no polls after dispose");
+    }
+
+    @Test
+    void aPollForTheOldRoomNeverOverwritesTheNewRoom() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        FileRecord stale = new FileRecord(FileTransferRules.newFileId(), "old-room.txt", 1, sha(new byte[1]), 1L);
+        FakeServer slowOld = new FakeServer((f, req, in, out) -> {
+            if (calls.incrementAndGet() > 1) {
+                f.release.await(20, TimeUnit.SECONDS); // every poll after the first one hangs
+            }
+            send(out, FileProtocol.buildListResponse(req.get("id").getAsString(), "netprog", List.of(stale)));
+        });
+        SharedFilesPanel p = pollingPanel(30, () -> true);
+        p.attachRoom(slowOld.client(), new RoomBinding("s-old", "netprog", 1L));
+        waitUntil(() -> calls.get() >= 2, "a poll for the old room is in flight");
+
+        FileRecord fresh = commitDirectly("revision", "new-room.pdf", random(1_000, 11));
+        RoomBinding newBinding = join("Amal", "revision");
+        p.attachRoom(realClient(newBinding), newBinding, "Exam Revision");
+        waitUntil(() -> listed(p).equals(List.of(fresh)), "the new room is listed");
+
+        slowOld.release.countDown(); // the old room's answer arrives too late
+        Thread.sleep(300);
+        assertEquals(List.of(fresh), listed(p), "a stale poll must never replace the new room's list");
+        assertEquals("Shared files — Exam Revision", onEdt(p::titleText));
+    }
+
+    @Test
+    void manualRefreshButtonStillWorks() throws Exception {
+        RoomBinding amal = join("Amal", "workshop");
+        panel.attachRoom(realClient(amal), amal); // default panel: not showing, so only manual refreshes run
+        await(panel.refresh());
+        assertTrue(onEdt(panel::emptyStateShown));
+        FileRecord added = commitDirectly("workshop", "handout.txt", "hi".getBytes(StandardCharsets.UTF_8));
+        Thread.sleep(200);
+        assertEquals(List.of(), listed(panel), "nothing changes without polling or a click");
+        onEdt(() -> {
+            panel.refreshButton().doClick();
+            return null;
+        });
+        waitUntil(() -> listed(panel).equals(List.of(added)), "the Refresh button reloads the list");
+        assertEquals("1 file in this room", onEdt(panel::statusText));
+    }
+
     @Test
     void failureMessagesAreFriendlyAndNeverStackTraces() {
         assertEquals("The file service is busy right now. Please try again in a moment.", SharedFilesPanel.describe(
