@@ -18,8 +18,10 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
@@ -31,6 +33,7 @@ import javax.swing.JSplitPane;
 import javax.swing.JTabbedPane;
 import javax.swing.JTable;
 import javax.swing.SwingConstants;
+import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.table.DefaultTableModel;
 import lk.studylink.client.notes.ClientTlsContexts;
@@ -55,6 +58,10 @@ import lk.studylink.shared.model.RoomBinding;
 public final class StarterFrame extends JFrame {
 
     private static final String UI_RESOURCE_PATH = "/studylink-ui.properties";
+    private static final int FEATURE_OWNER_COLUMN = 0;
+    private static final int FEATURE_STATUS_COLUMN = 5;
+    static final String PRIVATE_NOTES_CHECKING_STATUS =
+            "Implemented (checking local TLS 1.3 truststore; host listener checked on send)";
 
     private final RoomLifecyclePanel roomLifecyclePanel;
     private final ChatPanel chatPanel;
@@ -64,6 +71,7 @@ public final class StarterFrame extends JFrame {
     private final SharedFilesRoomSync sharedFilesSync;
     private final PrivateNoteBar privateNoteBar;
     private final JTable featureTable;
+    private final CompletableFuture<Void> privateNotesStatusCheck;
     private final JTabbedPane tabs;
     private final Timer presenceSyncTimer;
     private final AtomicBoolean cleanedUp = new AtomicBoolean(false);
@@ -75,7 +83,7 @@ public final class StarterFrame extends JFrame {
                 configSource,
                 new RoomClient(Objects.requireNonNull(config, "config must not be null")),
                 new ChatPanel(config),
-                System::getenv
+                privateNotesStatusSupplier(config, System::getenv)
         );
     }
 
@@ -85,7 +93,7 @@ public final class StarterFrame extends JFrame {
                 configSource,
                 roomClient,
                 new ChatPanel(Objects.requireNonNull(config, "config must not be null")),
-                System::getenv
+                privateNotesStatusSupplier(config, System::getenv)
         );
     }
 
@@ -95,7 +103,7 @@ public final class StarterFrame extends JFrame {
             RoomClient roomClient,
             ChatPanel chatPanel
     ) {
-        this(config, configSource, roomClient, chatPanel, System::getenv);
+        this(config, configSource, roomClient, chatPanel, privateNotesStatusSupplier(config, System::getenv));
     }
 
     StarterFrame(
@@ -105,11 +113,36 @@ public final class StarterFrame extends JFrame {
             ChatPanel chatPanel,
             Function<String, String> env
     ) {
+        this(
+                config,
+                configSource,
+                roomClient,
+                chatPanel,
+                privateNotesStatusSupplier(config, env)
+        );
+    }
+
+    private static Supplier<String> privateNotesStatusSupplier(
+            StudyLinkConfig config,
+            Function<String, String> env
+    ) {
+        Objects.requireNonNull(config, "config must not be null");
+        Objects.requireNonNull(env, "env must not be null");
+        return () -> describePrivateNotesStatus(config, env);
+    }
+
+    StarterFrame(
+            StudyLinkConfig config,
+            String configSource,
+            RoomClient roomClient,
+            ChatPanel chatPanel,
+            Supplier<String> privateNotesStatusSupplier
+    ) {
         Objects.requireNonNull(config, "config must not be null");
         Objects.requireNonNull(configSource, "configSource must not be null");
         Objects.requireNonNull(roomClient, "roomClient must not be null");
         Objects.requireNonNull(chatPanel, "chatPanel must not be null");
-        Objects.requireNonNull(env, "env must not be null");
+        Objects.requireNonNull(privateNotesStatusSupplier, "privateNotesStatusSupplier must not be null");
 
         Properties uiProps = loadUiProperties();
         String title = uiProps.getProperty("app.title", "StudyLink Desktop Client");
@@ -216,7 +249,8 @@ public final class StarterFrame extends JFrame {
         workspaceSplit.setContinuousLayout(true);
         workspaceSplit.setBorder(BorderFactory.createEmptyBorder());
 
-        this.featureTable = buildFeatureTable(config, env);
+        DefaultTableModel featureTableModel = buildFeatureTableModel(config);
+        this.featureTable = buildFeatureTable(featureTableModel);
         this.tabs = new JTabbedPane();
         tabs.addTab("Room Session, Discovery & Live Chat (M1 + M2 + M5)", workspaceSplit);
         tabs.addTab("Shared Files", sharedFilesPanel);
@@ -240,6 +274,11 @@ public final class StarterFrame extends JFrame {
         setContentPane(root);
         pack();
         setLocationRelativeTo(null);
+        this.privateNotesStatusCheck = startPrivateNotesStatusCheck(
+                featureTableModel,
+                findFeatureRow(featureTableModel, "M4"),
+                privateNotesStatusSupplier
+        );
     }
 
     /**
@@ -284,6 +323,11 @@ public final class StarterFrame extends JFrame {
     /** Package-private: feature overview table shown in the Configuration & Service Endpoints tab. */
     JTable featureTable() {
         return featureTable;
+    }
+
+    /** Package-private: completes after the background M4 local TLS readiness check and its EDT update finish. */
+    CompletableFuture<Void> privateNotesStatusCheck() {
+        return privateNotesStatusCheck;
     }
 
     /** Package-private: titles of the window's tabs, in order. */
@@ -411,7 +455,42 @@ public final class StarterFrame extends JFrame {
         return panel;
     }
 
-    private static JTable buildFeatureTable(StudyLinkConfig config, Function<String, String> env) {
+    private CompletableFuture<Void> startPrivateNotesStatusCheck(
+            DefaultTableModel model,
+            int privateNotesRow,
+            Supplier<String> statusSupplier
+    ) {
+        CompletableFuture<Void> completion = new CompletableFuture<>();
+        if (privateNotesRow < 0) {
+            completion.complete(null);
+            return completion;
+        }
+        Thread worker = new Thread(() -> {
+            try {
+                String resolvedStatus = statusSupplier.get();
+                if (cleanedUp.get() || resolvedStatus == null) {
+                    completion.complete(null);
+                    return;
+                }
+                SwingUtilities.invokeLater(() -> {
+                    try {
+                        if (!cleanedUp.get() && isDisplayable()) {
+                            model.setValueAt(resolvedStatus, privateNotesRow, FEATURE_STATUS_COLUMN);
+                        }
+                    } finally {
+                        completion.complete(null);
+                    }
+                });
+            } catch (Throwable t) {
+                completion.completeExceptionally(t);
+            }
+        }, "studylink-overview-tls-check");
+        worker.setDaemon(true);
+        worker.start();
+        return completion;
+    }
+
+    private static DefaultTableModel buildFeatureTableModel(StudyLinkConfig config) {
         String[] columns = {"Owner", "Package", "Port", "Transport / API", "Responsibility", "Status"};
         List<FeatureServiceSpec> services = FeatureServiceSpec.plannedServices(config);
         DefaultTableModel model = new DefaultTableModel(columns, 0) {
@@ -428,10 +507,13 @@ public final class StarterFrame extends JFrame {
                     spec.port(),
                     spec.transport(),
                     spec.summary(),
-                    featureStatusText(spec, config, env)
+                    initialFeatureStatusText(spec)
             });
         }
+        return model;
+    }
 
+    private static JTable buildFeatureTable(DefaultTableModel model) {
         JTable table = new JTable(model);
         table.setRowHeight(26);
         table.getTableHeader().setReorderingAllowed(false);
@@ -444,19 +526,35 @@ public final class StarterFrame extends JFrame {
         return table;
     }
 
+    private static int findFeatureRow(DefaultTableModel model, String ownerCode) {
+        for (int row = 0; row < model.getRowCount(); row++) {
+            if (ownerCode.equals(model.getValueAt(row, FEATURE_OWNER_COLUMN))) {
+                return row;
+            }
+        }
+        return -1;
+    }
+
+    static String initialFeatureStatusText(FeatureServiceSpec spec) {
+        return switch (spec.ownerCode()) {
+            case "M1" -> "Implemented (RoomClient + Swing Room Workspace)";
+            case "M2" -> "Implemented (DiscoveryClient + PresenceClient)";
+            case "M3" -> "Implemented (FileClient + Shared Files tab)";
+            case "M4" -> PRIVATE_NOTES_CHECKING_STATUS;
+            case "M5" -> "Implemented (ChatClient + Swing Live Room Chat)";
+            default -> spec.status();
+        };
+    }
+
     static String featureStatusText(
             FeatureServiceSpec spec,
             StudyLinkConfig config,
             Function<String, String> env
     ) {
-        return switch (spec.ownerCode()) {
-            case "M1" -> "Implemented (RoomClient + Swing Room Workspace)";
-            case "M2" -> "Implemented (DiscoveryClient + PresenceClient)";
-            case "M3" -> "Implemented (FileClient + Shared Files tab)";
-            case "M4" -> describePrivateNotesStatus(config, env);
-            case "M5" -> "Implemented (ChatClient + Swing Live Room Chat)";
-            default -> spec.status();
-        };
+        if ("M4".equals(spec.ownerCode())) {
+            return describePrivateNotesStatus(config, env);
+        }
+        return initialFeatureStatusText(spec);
     }
 
     static String describePrivateNotesStatus(StudyLinkConfig config, Function<String, String> env) {
