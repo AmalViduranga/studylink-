@@ -16,7 +16,7 @@ StudyLink is a Java 21 desktop application and local host server designed for su
 During a classroom tutorial or revision session, students often split their attention across one tool for live questions and another to locate shared lecture sheets. StudyLink unifies these workflows on the classroom LAN without requiring internet access or external cloud services:
 
 ### Session Host Walkthrough
-1. **Prepare & Start:** Before class, the host prepares local TLS key material (`local/host.p12` and `local/host-trust.p12`), sets `STUDYLINK_KEYSTORE_PASSWORD`, configures the host's LAN IPv4 address in `config/studylink.properties`, and launches `studylink-server.jar`.
+1. **Prepare & Start:** Before class, the host generates the demo TLS stores (`server/local/host.p12` and `client/local/host-trust.p12`) with `tools/prepare-demo-tls.ps1` ([tools/README.md](tools/README.md)), enters `STUDYLINK_KEYSTORE_PASSWORD` without displaying it, configures the host's LAN IPv4 address in `config/studylink.properties`, and launches `studylink-server.jar`.
 2. **Serve All Rooms:** One Java server process manages all three predefined study rooms (**Network Programming**, **Exam Revision**, and **Project Workshop**) across five configurable listener ports (`45400`–`45404`).
 3. **Read Confidential Notes Locally:** When a student submits a private question over TLS 1.3, the host receives it in an in-memory local inbox and inspects it from the server console (`list` / `read <noteId>`). Note bodies never appear in public room chat, shared files, or standard console logs.
 
@@ -36,18 +36,18 @@ During a classroom tutorial or revision session, students often split their atte
 
 ---
 
-## 2. Current Starter Capabilities vs. Planned Features
+## 2. Current Capabilities vs. Planned Features
 
-> **Honest Implementation Status (Phase-0 Foundation):** This repository currently provides the **verified Phase-0 starter baseline**. Working network listeners and feature UI panels are reserved for their respective owners (`M1`–`M5`).
+> **Honest Implementation Status:** `M1` TCP room control (`FrameCodec`, `RoomSessionRegistry`, `RoomControlServer`, `RoomClient`, `RoomLifecyclePanel`) and `M5` Java NIO live room chat (`NioFrameAccumulator`, `ChatProtocol`, `ChatServer`, `ChatClient`, `ChatPanel`) are implemented, tested, and wired end-to-end into `ServerMain` and `DesktopMain` / `StarterFrame` (`T02` & `T04`). `M3` concurrent room file sharing (`RoomFileStore`, `FileTransferServer`, `FileClient`, `SharedFilesPanel`) is implemented, tested, and wired end-to-end as the **Shared Files** tab (see [Section 7.1](#71-using-shared-files-m3) and [M3 evidence](docs/testing/T07-T08-T10-T12-file-sharing.md)). `M4` TLS 1.3 private notes (`NoteProtocol`, `PrivateNoteServer`, `HostInbox` and the host inbox console, `PrivateNoteClient`, `PrivateNoteBar` / `PrivateNotePanel`) are implemented, tested, and wired end-to-end into `ServerMain` and `StarterFrame` (see [tools/README.md](tools/README.md) and [M4 evidence](docs/testing/T09-T12-private-notes.md)). The `M2` row is maintained by its owner.
 
-| Capability / Component | Phase-0 Status (Today's Build) | Final LAN Demo Target (Release Baseline) |
+| Capability / Component | Current Status (Today's Build) | Final LAN Demo Target (Release Baseline) |
 | :--- | :--- | :--- |
 | **Maven Reactor & Wrapper (`shared`, `server`, `client`)** | **Implemented & Verified** — Builds on JDK 21 with Maven Wrapper `3.9.11`; produces shaded `studylink-server.jar` and `studylink-client.jar`. | Same build contract (`./mvnw clean verify`). |
 | **Shared Config Loader & CLI Diagnostics (`--help`, `--check-config`)** | **Implemented & Verified** — Validates required properties, port ranges (`1..65535`), distinct service ports, limits, and pre-TLS paths headlessly; prints non-secret JSON summary with Gson. | Used by both applications at startup and in CI. |
-| **Starter Server Launch (`ServerMain`)** | **Implemented & Verified** — Loads config, prints effective settings and the 5 planned service endpoints (`45400`–`45404`), explains that listeners are reserved for `M1`–`M5`, and exits cleanly (`0`). | Binds and runs all 5 live services concurrently in one host process. |
-| **Starter Client Launch (`DesktopMain` + `StarterFrame`)** | **Implemented & Verified** — Applies FlatLaf Light `3.6.1` on the Swing EDT and opens an honest starter status window showing configured rooms, ports, and feature ownership. | Full connection screen, room switcher, live chat tab, shared files tab with progress bar, and private note dialog. |
-| **Bootstrap Unit & Loopback Socket Smoke Tests** | **Implemented & Verified** — 15 headless JUnit Jupiter tests covering config validation, invalid inputs, CLI modes, and bounded loopback TCP/UDP ephemeral-port smoke checks. | Extended with `M1`–`M5` unit/integration tests and SRS acceptance tests `T01`–`T12` ([docs/testing/test-plan.md](docs/testing/test-plan.md)). |
-| **M1–M5 Network Features (`rooms`, `discovery`, `files`, `notes`, `chat`)** | **Planned** — Package directories scaffolded and reserved for individual owners. | Fully integrated across two or more classroom laptops on IPv4 LAN. |
+| **Host Server Launch (`ServerMain`)** | **Implemented & Verified (`M1 + M5`)** — Loads config, initializes the shared `RoomSessionRegistry`, binds and starts both the blocking TCP `RoomControlServer` (`server.host:port.rooms`, default `127.0.0.1:45401`) and the non-blocking Java NIO `ChatServer` (`server.host:port.chat`, default `127.0.0.1:45402`), reports both listening endpoints, rolls back cleanly on partial bind failure (exit code `1`), and releases both ports on shutdown. **`M3`:** after rooms and chat are bound it recovers the file store (`data.dir`) and starts the TCP file-transfer service (`server.host:port.files`, default `127.0.0.1:45403`) before discovery; storage or files-port failures roll everything back with exit code `1`. **`M4`:** it then starts the TLS 1.3 private-note service (`server.host:port.notes`, default `127.0.0.1:45404`), still before discovery. Missing or invalid TLS material leaves only private notes `UNAVAILABLE` (never a plaintext fallback); valid material with an occupied notes port rolls everything back with exit code `1`. On an interactive terminal, the local host inbox console (`help`, `list`, `read <noteId>`) starts after the banner. | Binds and runs all 5 live services concurrently in one host process. |
+| **Desktop Client Launch (`DesktopMain` + `StarterFrame` + `RoomLifecyclePanel` + `ChatPanel`)** | **Implemented & Verified (`M1 + M5`)** — Applies FlatLaf Light `3.6.1` on the Swing EDT and opens the unified room-control and live room-chat workspace (`RoomLifecyclePanel` + `ChatPanel` inside `StarterFrame`), automatically subscribing `ChatPanel` to the active control host and `HELLO`-advertised `chatNioTcp` port on room join/switch and cleaning up on leave, disconnect, or window close. **`M3`:** a **Shared Files** tab (`SharedFilesPanel`) follows the joined room (attach on join/switch, detach on leave/disconnect/lost session) and is disposed with the window. **`M4`:** a **Private note to host…** button below the room panel opens the private-note dialog (`PrivateNotePanel`) for the joined room; it is disabled outside a room, follows join/switch/leave/disconnect, and is disposed with the window. | Full UDP discovery panel (`M2`), room switcher (`M1`), live chat tab (`M5`), shared files tab (`M3`), and private note dialog (`M4`). |
+| **Unit & Loopback Socket Integration Tests** | **Implemented & Verified** — Headless JUnit Jupiter suite covering config validation, CLI modes, `ServerMain` dual-listener launcher lifecycle & partial-startup rollback, `FrameCodec`, `RoomSessionRegistry`, `RoomControlServer`, `RoomClient` (including 5 s ping / 20 s inactivity expiry), `RoomLifecyclePanel` + `ChatPanel` Swing EDT integration, and `M5` NIO chat (`NioFrameAccumulator`, `ChatServer`, `ChatClient`, `ChatPanel`). **`M3`:** file protocol, store and recovery, server (pool, `BUSY`, upload, download, cancellation, watchdog), client, Swing panel and end-to-end acceptance (`FileSharingAcceptanceTest`). **`M4`:** note protocol and receipt, TLS store checks, the TLS 1.3 server (TLS 1.2 and plaintext rejected, idempotent retry, inbox limit, stale binding), host inbox and console, the client (truststore-only trust, SAN host check, uncertain outcomes), the Swing note dialog, and `ServerMain` integration. | Extended with `M2`–`M4` unit/integration tests and SRS acceptance tests `T01`–`T12` ([docs/testing/test-plan.md](docs/testing/test-plan.md)). |
+| **M1–M5 Network Features (`rooms`, `discovery`, `files`, `notes`, `chat`)** | **In Progress (`M1`, `M3`, `M4` & `M5` Integrated)** — `M1` room control and `M5` Java NIO live room chat run end-to-end from `ServerMain` and `DesktopMain` (`T02` & `T04` verified); `M3` (`files`) runs end-to-end as the Shared Files tab (`T07`/`T08`/`T10`/`T12` M3 parts verified); `M4` (`notes`) runs end-to-end over TLS 1.3 (`T09` and the `T12` M4 part verified on loopback and on one laptop); `M2` (`discovery`) status is maintained by its feature owner. Full multi-laptop LAN integration remains the target (right column); for `M4` it has not been verified yet. | Fully integrated across two or more classroom laptops on IPv4 LAN. |
 
 ---
 
@@ -75,7 +75,8 @@ studylink/
 │   ├── src/main/resources/studylink-ui.properties
 │   └── src/test/java/lk/studylink/client
 ├── config/studylink.example.properties      # Committed loopback baseline configuration
-├── tools/README.md                          # Reserved for M4 local TLS 1.3 PKCS12 setup & handoff
+├── tools/README.md                          # M4 TLS 1.3 demo setup, launch & certificate handoff
+├── tools/prepare-demo-tls.ps1               # M4 demo TLS store generator (JDK 21 keytool)
 ├── docs/
 │   ├── architecture/protocol.md             # Protocol v1 endpoints, framing & JOIN example
 │   ├── testing/test-plan.md                 # Bootstrap tests vs. SRS T01–T12 acceptance plan
@@ -189,8 +190,11 @@ java -jar client/target/studylink-client.jar --help
 java -jar server/target/studylink-server.jar --config config/studylink.example.properties --check-config
 java -jar client/target/studylink-client.jar --config config/studylink.example.properties --check-config
 
-# 5. Launch the Phase-0 starter server and Swing desktop client
+# 5. Launch the host server (binds TCP room-control on server.host:port.rooms, default 127.0.0.1:45401)
+#    Stop interactively with Ctrl+C, or from another terminal with: Stop-Process -Id <PID>
 java -jar server/target/studylink-server.jar --config config/studylink.properties
+
+# 6. Launch the Swing desktop client
 java -jar client/target/studylink-client.jar --config config/studylink.properties
 ```
 
@@ -215,21 +219,77 @@ java -jar client/target/studylink-client.jar --help
 java -jar server/target/studylink-server.jar --config config/studylink.example.properties --check-config
 java -jar client/target/studylink-client.jar --config config/studylink.example.properties --check-config
 
-# 5. Launch the Phase-0 starter server and Swing desktop client
+# 5. Launch the host server (binds TCP room-control on server.host:port.rooms, default 127.0.0.1:45401)
+#    Stop interactively with Ctrl+C, or from another terminal with: kill -TERM <PID>
 java -jar server/target/studylink-server.jar --config config/studylink.properties
+
+# 6. Launch the Swing desktop client
 java -jar client/target/studylink-client.jar --config config/studylink.properties
 ```
 
-### Expected Output (Today's Starter vs. Final Release)
+### Expected Output (Today's Build vs. Final Release)
 
 - **`--check-config` (Valid Config):** Exits with code `0` and prints a single-line Gson JSON summary of effective non-secret settings:
   ```json
   {"status":"OK","component":"studylink-server","configSource":"config\\studylink.example.properties","protocolVersion":1,"serverId":"studylink-local","serverHost":"127.0.0.1","networkInterface":"loopback","ports":{"discoveryUdp":45400,"roomsTcp":45401,"chatNioTcp":45402,"filesTcp":45403,"notesTlsTcp":45404},"dataDir":"var/room-files","tls":{"protocol":"TLSv1.3","serverStore":"local/host.p12","clientTrustStore":"local/host-trust.p12"},"rooms":[{"id":"netprog","name":"Network Programming"},{"id":"revision","name":"Exam Revision"},{"id":"workshop","name":"Project Workshop"}],"limits":{"maxFrameBytes":16384,"maxUdpBytes":1200,"maxChatTextBytes":2048,"maxNoteTextBytes":2048,"maxFileSizeBytes":5242880,"fileWorkerThreads":4,"fileQueueCapacity":8,"maxSlowClientQueueBytes":65536}}
   ```
 - **`--check-config` (Missing or Invalid Config):** Exits with a nonzero code (`1` or `2`) and prints a descriptive diagnostic to `stderr` (for example, `Configuration file not found` or `Port out of range for 'port.rooms'`).
-- **Today's Normal Server Launch (`ServerMain`):** Validates configuration, prints the host summary, predefined rooms, and the five planned service endpoints (`M1`–`M5`), states that network listeners are planned and not bound in the starter build, and exits cleanly with code `0`.
-- **Today's Normal Client Launch (`DesktopMain`):** Initializes FlatLaf Light `3.6.1` on the Swing Event Dispatch Thread and opens the `StudyLink Desktop Client — Starter Baseline` window showing effective non-secret settings and the five planned feature areas.
+- **Today's Normal Server Launch (`ServerMain`):** Validates configuration, initializes the shared `RoomSessionRegistry`, binds and starts both `RoomControlServer` (`server.host:port.rooms`, default `127.0.0.1:45401`) and `ChatServer` (`server.host:port.chat`, default `127.0.0.1:45402`), prints `[studylink-server] TCP room-control service listening on 127.0.0.1:45401` and `[studylink-server] NIO live room-chat service listening on 127.0.0.1:45402`, and stays running until stopped with `Ctrl+C` (or `Stop-Process -Id <PID>` / `kill -TERM <PID>`). If either configured port is occupied, it rolls back any already-bound listener, prints a descriptive bind error to `stderr`, and exits with code `1`.
+- **Today's Normal Client Launch (`DesktopMain`):** Initializes FlatLaf Light `3.6.1` on the Swing Event Dispatch Thread and opens the `StudyLink Desktop Client` window (`StarterFrame`) with the unified `RoomLifecyclePanel` + `ChatPanel` workspace tab (`Room Session & Live Chat (M1 + M5)`) alongside the configuration and endpoint overview tab.
 - **Final Classroom Release Launch:** Once `M1`–`M5` merge their feature branches, `studylink-server.jar` remains running with all five listeners active (`45400`–`45404`) and the local host inbox console ready, while `studylink-client.jar` opens the interactive connection screen and room workspace.
+
+### 7.1 Using Shared Files (M3)
+
+**What it does.** Students in the same room share `.pdf` and `.txt` files. Everyone in that room can list and download them. Files never cross rooms, every download is checked against its SHA-256 before it is saved, and completed files survive a server restart.
+
+**How it works.**
+- **Server:** the host's `FileTransferServer` listens on `port.files` (default TCP `45403`). Each list, upload or download is its own TCP connection with the length-prefixed JSON frames from [protocol.md §3.4](docs/architecture/protocol.md); file bytes travel raw after `READY` / `SENDING`.
+  - 4 worker threads and 8 queued connections; anything beyond that is answered with `BUSY`.
+  - Every request carries the student's `RoomBinding`, and the server rejects stale bindings.
+- **Client:** the **Shared Files** tab (`SharedFilesPanel`) uses `FileClient`. It reaches the server at the host of your room connection and the `filesTcp` port advertised in `HELLO`.
+
+**Run it.**
+1. Start the server normally. The file service starts with it, and the banner shows `M3  files … LISTENING on 127.0.0.1:45403` and a `File store recovery: …` line:
+   ```powershell
+   java -jar server/target/studylink-server.jar --config config/studylink.properties
+   ```
+2. Start two clients (two windows, same command):
+   ```powershell
+   java -jar client/target/studylink-client.jar --config config/studylink.properties
+   ```
+3. In each client, connect with a different display name and join the **same** room. Open the **Shared Files** tab: before joining it says "Join a room to see and share its files."
+
+**Use it.**
+- **Upload…** (Alt+U): choose a `.pdf` or `.txt`. A transfer row shows progress, and the list refreshes when the upload is committed.
+- **Refresh** (Alt+R): reloads the room's list (name, size, upload time, short SHA-256).
+- **Download…** (Alt+D): saves the selected file. Bytes go to a temporary `.part` file next to the destination and are published only after the size and SHA-256 match. **An existing file is never overwritten**; the dialog asks for another name.
+- **Check integrity yourself:** `Get-FileHash <original> -Algorithm SHA256` and `Get-FileHash <downloaded copy> -Algorithm SHA256` must be equal.
+
+**Rules and limits** (enforced by both the client and the server):
+- `.pdf` / `.txt` only (case-insensitive), with a name of at most 100 UTF-8 bytes and no `/`, `\` or control characters.
+- `1 .. 5,242,880` bytes (`limits.maxFileSizeBytes`).
+- At most 25 committed files per room (`limits.maxFilesPerRoom`); there is no delete operation.
+- Equal display names are allowed and get distinct file IDs.
+
+**Room changes and cancellation.**
+- Switching rooms, leaving or disconnecting cancels that room's running transfers. The tab shows "Cancelled: the room changed" or "…you left the room", and nothing is published in either room.
+- Each transfer row has its own **Cancel** button.
+- If the connection drops after a whole upload was sent, the tab says the upload "may or may not have been saved" and refreshes the list. It **never retries automatically**; check the list before uploading again.
+
+**Storage and restart.**
+- Committed files live under `data.dir` (default `var/room-files`, relative to the server's working directory) as `rooms/<roomId>/<fileId>/content.bin` + `bundle.json`.
+- On startup the server clears `staging/` (incomplete uploads) and rebuilds the catalogue from valid bundles; invalid bundles are removed and logged.
+- Configured room IDs must be safe directory names ([protocol.md §2](docs/architecture/protocol.md)).
+- Keep `data.dir` out of OneDrive-synced folders: cloud placeholder files are not regular files and would be treated as invalid bundles.
+
+**Errors you may see:** busy service (try again shortly), "You are no longer in this room", room file limit reached, file no longer available (refresh), storage error on the host, and connection problems. Messages never contain stack traces.
+
+**Tests.** The M3 parts of `T07`, `T08`, `T10` and `T12` are automated ([evidence](docs/testing/T07-T08-T10-T12-file-sharing.md)):
+```powershell
+.\mvnw.cmd -o -pl client -am test "-Dtest=FileSharingAcceptanceTest*,FileClient*,SharedFiles*" -Dsurefire.failIfNoSpecifiedTests=false
+.\mvnw.cmd -o -pl server -am test "-Dtest=RoomFileStore*,FileTransferServer*,ServerStarterAndSocketSmokeTest*" -Dsurefire.failIfNoSpecifiedTests=false
+.\mvnw.cmd -o verify   # full reactor; stop any running StudyLink server first (ChatServerIntegrationTest binds port 45402)
+```
 
 ---
 
@@ -238,15 +298,19 @@ java -jar client/target/studylink-client.jar --config config/studylink.propertie
 Once the networking features (`M1`–`M5`) are integrated, use the following multi-laptop procedure for integration testing and the live classroom demonstration (SRS Section 4.1 & Section 8.1):
 
 1. **Connect laptops to the same IPv4 LAN / Wi-Fi** and determine the host laptop's LAN IPv4 address (e.g., `192.168.1.50`).
-2. **Prepare TLS Identity & Truststore (`M4`):**
-   - On the host laptop, generate `local/host.p12` (including `SAN=IP:192.168.1.50,IP:127.0.0.1,DNS:localhost`) and export the public certificate to `local/host-trust.p12` following [tools/README.md](tools/README.md).
-   - Copy **only** `local/host-trust.p12` to each student client laptop and verify its SHA-256 fingerprint.
-   - Set environment variables:
-     - Host PowerShell: `$env:STUDYLINK_KEYSTORE_PASSWORD = "<host-keystore-password>"`
-     - Client PowerShell: `$env:STUDYLINK_TRUSTSTORE_PASSWORD = "<client-truststore-password>"`
+2. **Prepare TLS Identity & Truststore (`M4`):** follow [tools/README.md](tools/README.md) §1–§4.
+   - On the host laptop, from the repository root, run `powershell -ExecutionPolicy Bypass -File tools\prepare-demo-tls.ps1 -WithUntrustedDemoStore`. It writes `server/local/host.p12` and `client/local/host-trust.p12` with SANs for `localhost`, `127.0.0.1` and the host's active LAN IPv4 addresses (add others with `-IpAddress 192.168.1.50`), and prints the certificate's SHA-256 fingerprint.
+   - In `config/studylink.properties` on the host and the clients, set `tls.serverStore=server/local/host.p12` and `tls.clientTrustStore=client/local/host-trust.p12`, and start both JARs from the repository root.
+   - Copy **only** `client/local/host-trust.p12` to each student laptop (same folder) and compare its SHA-256 fingerprint with the host's.
+   - Enter the passwords without displaying them, with the `Read-Host -AsSecureString` commands in [tools/README.md](tools/README.md) §3: `STUDYLINK_KEYSTORE_PASSWORD` on the host, `STUDYLINK_TRUSTSTORE_PASSWORD` on each client. Never type a password in plain text on a command line, and never store it with `setx`.
 3. **Configure `config/studylink.properties`:**
    - Set `server.host=192.168.1.50` (and the active `network.interface`) on the host and clients.
-   - Ensure firewall rules on the host allow inbound **UDP `45400`** and **TCP `45401`–`45404`**.
+   - Ensure firewall rules on the host allow inbound **UDP `45400`** (`M2` discovery & presence) and **TCP `45401`–`45404`** (`M1` rooms `45401`, `M5` chat `45402`, `M3` files `45403`, `M4` TLS notes `45404`). Example in Windows PowerShell (Run as Administrator):
+     ```powershell
+     New-NetFirewallRule -DisplayName "StudyLink UDP Discovery (M2)" -Direction Inbound -Protocol UDP -LocalPort 45400 -Action Allow
+     New-NetFirewallRule -DisplayName "StudyLink TCP Services (M1,M3,M4,M5)" -Direction Inbound -Protocol TCP -LocalPort 45401-45404 -Action Allow
+     ```
+   - If the classroom Wi-Fi filters UDP broadcasts or enables client isolation, use **Apply Manual** (`Manual Host` + `Port`) as the fallback to enter the host's IPv4 address and TCP control port (`45401`).
 4. **Start the Host Server (Laptop 1):**
    ```powershell
    java -jar server/target/studylink-server.jar --config config/studylink.properties
@@ -271,7 +335,7 @@ Once the networking features (`M1`–`M5`) are integrated, use the following mul
 | `Configuration file not found` or nonzero exit on `--check-config` | Path passed to `--config` does not exist or `config/studylink.properties` was not copied yet | Copy `config/studylink.example.properties` to `config/studylink.properties`, or pass `--config config/studylink.example.properties`. |
 | `Duplicate port` or `Port out of range` error | Two services share a port or a port is outside `1..65535` | Assign distinct ports in `1..65535` (defaults: `45400`, `45401`, `45402`, `45403`, `45404`). |
 | UDP discovery finds no server across two laptops on Wi-Fi | Classroom Wi-Fi filters UDP broadcast packets or Windows Defender Firewall is set to Public profile | Wait 3 seconds (or click manual entry immediately) and enter the host's LAN IPv4 address and TCP control port `45401`. Allow Java on private/domain networks or open UDP `45400` and TCP `45401`–`45404`. |
-| TLS private note fails handshake (`M4`) | Client truststore does not match host keystore, or host IP changed after certificate generation | Regenerate `local/host.p12` with the current host LAN IP in the Subject Alternative Name (SAN) and redistribute `local/host-trust.p12` ([tools/README.md](tools/README.md)). |
+| TLS private note fails handshake (`M4`) | Client truststore does not match host keystore, or host IP changed after certificate generation | Run `tools\prepare-demo-tls.ps1 -Force` again on the current network (add `-IpAddress <host LAN IP>` if needed) so the certificate's Subject Alternative Name (SAN) lists the current host IP, then copy the new `client/local/host-trust.p12` to every client ([tools/README.md](tools/README.md) §6). |
 
 ---
 

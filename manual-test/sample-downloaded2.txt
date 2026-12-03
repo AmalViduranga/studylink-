@@ -1,0 +1,2 @@
+﻿StudyLink M3 S12 manual UI test.
+This file is used to verify the SharedFilesPanel upload and download workflow.

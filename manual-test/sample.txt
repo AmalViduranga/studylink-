@@ -1,0 +1,3 @@
+﻿StudyLink M3 S10 manual upload test.
+This file is being uploaded through FileClient.
+The upload should preserve these exact bytes.
