@@ -70,12 +70,12 @@ public final class PresenceRegistry {
             return Optional.empty();
         }
         if (!membershipView.isCurrent(binding)) {
-            evictSession(binding.sessionId());
+            evictBinding(binding);
             return Optional.empty();
         }
         Optional<SessionInfo> sessionInfo = sessionLookup.apply(binding.sessionId());
         if (sessionInfo.isEmpty()) {
-            evictSession(binding.sessionId());
+            evictBinding(binding);
             return Optional.empty();
         }
 
@@ -83,10 +83,19 @@ public final class PresenceRegistry {
         lock.lock();
         try {
             sweepExpiredLocked(now);
+            if (!membershipView.isCurrent(binding)) {
+                evictBindingLocked(binding);
+                return Optional.empty();
+            }
 
             Lease existing = leasesBySessionId.get(binding.sessionId());
-            if (existing != null && existing.binding.equals(binding) && seq <= existing.lastSeq) {
-                return Optional.empty();
+            if (existing != null) {
+                if (existing.binding.equals(binding) && seq <= existing.lastSeq) {
+                    return Optional.empty();
+                }
+                if (existing.binding.revision() > binding.revision()) {
+                    return Optional.empty();
+                }
             }
 
             leasesBySessionId.put(
@@ -127,10 +136,7 @@ public final class PresenceRegistry {
         }
         lock.lock();
         try {
-            Lease existing = leasesBySessionId.get(invalidatedBinding.sessionId());
-            if (existing != null && existing.binding.equals(invalidatedBinding)) {
-                leasesBySessionId.remove(invalidatedBinding.sessionId());
-            }
+            evictBindingLocked(invalidatedBinding);
         } finally {
             lock.unlock();
         }
@@ -149,12 +155,10 @@ public final class PresenceRegistry {
         }
     }
 
-    private void evictSession(String sessionId) {
-        lock.lock();
-        try {
-            leasesBySessionId.remove(sessionId);
-        } finally {
-            lock.unlock();
+    private void evictBindingLocked(RoomBinding invalidatedBinding) {
+        Lease existing = leasesBySessionId.get(invalidatedBinding.sessionId());
+        if (existing != null && existing.binding.equals(invalidatedBinding)) {
+            leasesBySessionId.remove(invalidatedBinding.sessionId());
         }
     }
 

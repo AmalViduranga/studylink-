@@ -74,6 +74,7 @@ public final class RoomControlServer implements AutoCloseable {
     public static final String ERR_UNSUPPORTED_OP = "UNSUPPORTED_OP";
     public static final String ERR_NOT_REGISTERED = "NOT_REGISTERED";
     public static final String ERR_ALREADY_REGISTERED = "ALREADY_REGISTERED";
+    public static final long DEFAULT_HELLO_TIMEOUT_MS = 10_000L;
 
     private static final System.Logger LOGGER = System.getLogger(RoomControlServer.class.getName());
     private static final int SHUTDOWN_WAIT_MILLIS = 3_000;
@@ -86,6 +87,7 @@ public final class RoomControlServer implements AutoCloseable {
     private final RoomSessionRegistry registry;
     private final LongSupplier nanoTimeSource;
     private final long sessionExpiryNanos;
+    private final long helloTimeoutNanos;
     private final long expirySweepIntervalMs;
 
     private final ReentrantLock stateLock = new ReentrantLock();
@@ -94,7 +96,9 @@ public final class RoomControlServer implements AutoCloseable {
     private final CountDownLatch shutdownComplete = new CountDownLatch(1);
     private final Set<Socket> activeSockets = ConcurrentHashMap.newKeySet();
     private final Set<String> activeSessionIds = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Socket, UnregisteredConnection> unregisteredConnections = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, RegisteredConnection> registeredConnections = new ConcurrentHashMap<>();
+    private final AtomicInteger activeWorkers = new AtomicInteger(0);
     private final ReentrantLock cleanupMonitor = new ReentrantLock();
     private final Condition cleanupCondition = cleanupMonitor.newCondition();
 
@@ -156,6 +160,31 @@ public final class RoomControlServer implements AutoCloseable {
             RoomSessionRegistry registry,
             LongSupplier nanoTimeSource
     ) {
+        this(
+                bindHost,
+                requestedPort,
+                config,
+                registry,
+                nanoTimeSource,
+                Math.min(
+                        DEFAULT_HELLO_TIMEOUT_MS,
+                        Objects.requireNonNull(config, "config must not be null").controlSessionExpiryMs()
+                )
+        );
+    }
+
+    /**
+     * Package-private constructor allowing tests to configure a short bounded initial {@code HELLO}
+     * deadline alongside a monotonic clock source.
+     */
+    RoomControlServer(
+            String bindHost,
+            int requestedPort,
+            StudyLinkConfig config,
+            RoomSessionRegistry registry,
+            LongSupplier nanoTimeSource,
+            long helloTimeoutMs
+    ) {
         Objects.requireNonNull(bindHost, "bindHost must not be null");
         if (bindHost.isBlank()) {
             throw new IllegalArgumentException("bindHost must not be blank");
@@ -172,8 +201,13 @@ public final class RoomControlServer implements AutoCloseable {
         if (expiryMs < 1) {
             throw new IllegalArgumentException("controlSessionExpiryMs must be >= 1, found " + expiryMs);
         }
+        if (helloTimeoutMs < 1L) {
+            throw new IllegalArgumentException("helloTimeoutMs must be >= 1, found " + helloTimeoutMs);
+        }
         this.sessionExpiryNanos = TimeUnit.MILLISECONDS.toNanos(expiryMs);
-        this.expirySweepIntervalMs = Math.max(10L, Math.min(200L, expiryMs / 10L));
+        this.helloTimeoutNanos = TimeUnit.MILLISECONDS.toNanos(helloTimeoutMs);
+        long minTimeoutMs = Math.min(expiryMs, helloTimeoutMs);
+        this.expirySweepIntervalMs = Math.max(10L, Math.min(200L, minTimeoutMs / 10L));
     }
 
     /**
@@ -300,6 +334,29 @@ public final class RoomControlServer implements AutoCloseable {
         return activeSockets.size();
     }
 
+    /** Package-private: number of client worker threads currently executing connection handlers. */
+    int activeWorkerCount() {
+        return activeWorkers.get();
+    }
+
+    /** Package-private: waits until both active connections and active workers reach zero. */
+    boolean awaitAllConnectionsReleased(long timeout, TimeUnit unit) throws InterruptedException {
+        Objects.requireNonNull(unit, "unit must not be null");
+        long remainingNanos = unit.toNanos(timeout);
+        cleanupMonitor.lock();
+        try {
+            while (!activeSockets.isEmpty() || activeWorkers.get() > 0) {
+                if (remainingNanos <= 0L) {
+                    return false;
+                }
+                remainingNanos = cleanupCondition.awaitNanos(remainingNanos);
+            }
+            return true;
+        } finally {
+            cleanupMonitor.unlock();
+        }
+    }
+
     /**
      * Waits up to the specified timeout for {@code sessionId} to be removed from the backing
      * {@link RoomSessionRegistry} (for example, after an abrupt client socket disconnect).
@@ -367,6 +424,11 @@ public final class RoomControlServer implements AutoCloseable {
             if (expiryToShutdown != null) {
                 expiryToShutdown.shutdownNow();
             }
+
+            for (UnregisteredConnection pending : unregisteredConnections.values()) {
+                releaseUnregisteredConnection(pending);
+            }
+            unregisteredConnections.clear();
 
             for (RegisteredConnection regConn : registeredConnections.values()) {
                 releaseConnection(regConn);
@@ -442,6 +504,12 @@ public final class RoomControlServer implements AutoCloseable {
         }
         long nowNanos = nanoTimeSource.getAsLong();
         int expiredCount = 0;
+        for (UnregisteredConnection pending : unregisteredConnections.values()) {
+            if (pending.tryMarkExpired(nowNanos, helloTimeoutNanos)) {
+                expiredCount++;
+                releaseUnregisteredConnection(pending);
+            }
+        }
         for (RegisteredConnection regConn : registeredConnections.values()) {
             if (regConn.tryMarkExpired(nowNanos, sessionExpiryNanos)) {
                 expiredCount++;
@@ -472,25 +540,24 @@ public final class RoomControlServer implements AutoCloseable {
             }
 
             configureAcceptedSocket(clientSocket);
+            UnregisteredConnection pendingConn = new UnregisteredConnection(clientSocket, nanoTimeSource.getAsLong());
             activeSockets.add(clientSocket);
+            unregisteredConnections.put(clientSocket, pendingConn);
             if (closed.get()) {
-                activeSockets.remove(clientSocket);
-                closeQuietly(clientSocket);
+                releaseUnregisteredConnection(pendingConn);
                 break;
             }
 
             ExecutorService executor = this.clientExecutor;
             if (executor == null || executor.isShutdown()) {
-                activeSockets.remove(clientSocket);
-                closeQuietly(clientSocket);
+                releaseUnregisteredConnection(pendingConn);
                 break;
             }
 
             try {
-                executor.execute(() -> handleClientConnection(clientSocket));
+                executor.execute(() -> handleClientConnection(clientSocket, pendingConn));
             } catch (RuntimeException e) {
-                activeSockets.remove(clientSocket);
-                closeQuietly(clientSocket);
+                releaseUnregisteredConnection(pendingConn);
             }
         }
     }
@@ -503,7 +570,8 @@ public final class RoomControlServer implements AutoCloseable {
         }
     }
 
-    private void handleClientConnection(Socket clientSocket) {
+    private void handleClientConnection(Socket clientSocket, UnregisteredConnection pendingConn) {
+        activeWorkers.incrementAndGet();
         SessionInfo boundSession = null;
         RegisteredConnection registeredConn = null;
         try (Socket socket = clientSocket;
@@ -524,6 +592,12 @@ public final class RoomControlServer implements AutoCloseable {
                     break;
                 }
 
+                if (registeredConn == null
+                        && pendingConn.tryMarkExpired(nanoTimeSource.getAsLong(), helloTimeoutNanos)) {
+                    releaseUnregisteredConnection(pendingConn);
+                    break;
+                }
+
                 String requestId = extractValidRequestId(request);
                 if (requestId == null) {
                     // No valid request ID exists to correlate a response: close connection predictably
@@ -535,6 +609,7 @@ public final class RoomControlServer implements AutoCloseable {
                         requestId,
                         boundSession,
                         registeredConn,
+                        pendingConn,
                         clientSocket
                 );
                 if (outcome.connectionExpired()) {
@@ -551,6 +626,8 @@ public final class RoomControlServer implements AutoCloseable {
         } catch (IOException ignored) {
             // Connection dropped or closed during shutdown/expiry; cleanup runs in finally
         } finally {
+            pendingConn.markClosed();
+            unregisteredConnections.remove(clientSocket, pendingConn);
             activeSockets.remove(clientSocket);
             if (registeredConn != null) {
                 releaseConnection(registeredConn);
@@ -559,6 +636,7 @@ public final class RoomControlServer implements AutoCloseable {
                 registry.closeSession(boundSession.sessionId());
             }
             closeQuietly(clientSocket);
+            activeWorkers.decrementAndGet();
             signalCleanupMonitor();
         }
     }
@@ -568,6 +646,7 @@ public final class RoomControlServer implements AutoCloseable {
             String requestId,
             SessionInfo boundSession,
             RegisteredConnection registeredConn,
+            UnregisteredConnection pendingConn,
             Socket clientSocket
     ) {
         if (!hasSupportedProtocolVersion(request)) {
@@ -615,7 +694,7 @@ public final class RoomControlServer implements AutoCloseable {
         }
 
         return switch (op) {
-            case OP_HELLO -> handleHello(requestId, data, boundSession, registeredConn, clientSocket);
+            case OP_HELLO -> handleHello(requestId, data, boundSession, registeredConn, pendingConn, clientSocket);
             case OP_LIST_ROOMS -> handleListRooms(requestId, request, data, boundSession, registeredConn);
             case OP_JOIN -> handleJoin(requestId, request, data, boundSession, registeredConn);
             case OP_LEAVE -> handleLeave(requestId, request, data, boundSession, registeredConn);
@@ -645,6 +724,7 @@ public final class RoomControlServer implements AutoCloseable {
             JsonObject data,
             SessionInfo boundSession,
             RegisteredConnection registeredConn,
+            UnregisteredConnection pendingConn,
             Socket clientSocket
     ) {
         if (boundSession != null) {
@@ -654,6 +734,11 @@ public final class RoomControlServer implements AutoCloseable {
                     "Session is already registered on this connection as '" + boundSession.displayName() + "'"
             );
             return new ConnectionDispatchOutcome(boundSession, registeredConn, err, false, false);
+        }
+
+        if (pendingConn.tryMarkExpired(nanoTimeSource.getAsLong(), helloTimeoutNanos)) {
+            releaseUnregisteredConnection(pendingConn);
+            return new ConnectionDispatchOutcome(null, null, null, true, true);
         }
 
         String rawDisplayName = (data == null) ? null : extractStrictStringField(data, "displayName");
@@ -674,10 +759,18 @@ public final class RoomControlServer implements AutoCloseable {
             return new ConnectionDispatchOutcome(null, null, err, false, false);
         }
 
+        long nowNanos = nanoTimeSource.getAsLong();
+        if (!pendingConn.tryPromoteToRegistered(nowNanos, helloTimeoutNanos)) {
+            registry.closeSession(newSession.sessionId());
+            releaseUnregisteredConnection(pendingConn);
+            return new ConnectionDispatchOutcome(null, null, null, true, true);
+        }
+        unregisteredConnections.remove(clientSocket, pendingConn);
+
         RegisteredConnection newRegConn = new RegisteredConnection(
                 newSession,
                 clientSocket,
-                nanoTimeSource.getAsLong()
+                nowNanos
         );
         activeSessionIds.add(newSession.sessionId());
         registeredConnections.put(newSession.sessionId(), newRegConn);
@@ -1014,6 +1107,17 @@ public final class RoomControlServer implements AutoCloseable {
         return response;
     }
 
+    private void releaseUnregisteredConnection(UnregisteredConnection pending) {
+        if (pending == null) {
+            return;
+        }
+        pending.markClosed();
+        unregisteredConnections.remove(pending.socket, pending);
+        activeSockets.remove(pending.socket);
+        closeQuietly(pending.socket);
+        signalCleanupMonitor();
+    }
+
     private void releaseConnection(RegisteredConnection regConn) {
         if (regConn == null) {
             return;
@@ -1062,6 +1166,61 @@ public final class RoomControlServer implements AutoCloseable {
             boolean closeConnectionAfterResponse,
             boolean connectionExpired
     ) {
+    }
+
+    private static final class UnregisteredConnection {
+        private final Socket socket;
+        private final long acceptedAtNanos;
+        private final ReentrantLock stateLock = new ReentrantLock();
+        private boolean promoted;
+        private boolean expiredOrClosed;
+
+        private UnregisteredConnection(Socket socket, long acceptedAtNanos) {
+            this.socket = socket;
+            this.acceptedAtNanos = acceptedAtNanos;
+        }
+
+        private boolean tryPromoteToRegistered(long nowNanos, long helloTimeoutNanos) {
+            stateLock.lock();
+            try {
+                if (promoted || expiredOrClosed) {
+                    return false;
+                }
+                if (nowNanos - acceptedAtNanos >= helloTimeoutNanos) {
+                    expiredOrClosed = true;
+                    return false;
+                }
+                promoted = true;
+                return true;
+            } finally {
+                stateLock.unlock();
+            }
+        }
+
+        private boolean tryMarkExpired(long nowNanos, long helloTimeoutNanos) {
+            stateLock.lock();
+            try {
+                if (promoted || expiredOrClosed) {
+                    return false;
+                }
+                if (nowNanos - acceptedAtNanos < helloTimeoutNanos) {
+                    return false;
+                }
+                expiredOrClosed = true;
+                return true;
+            } finally {
+                stateLock.unlock();
+            }
+        }
+
+        private void markClosed() {
+            stateLock.lock();
+            try {
+                expiredOrClosed = true;
+            } finally {
+                stateLock.unlock();
+            }
+        }
     }
 
     private static final class RegisteredConnection {

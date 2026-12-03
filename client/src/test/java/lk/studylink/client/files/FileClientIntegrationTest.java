@@ -142,13 +142,20 @@ class FileClientIntegrationTest {
     @Test
     void saturatedServerIsReportedAsBusy() throws Exception {
         RoomBinding b = join("Amal", "netprog");
-        for (int i = 0; i < 12; i++) { // 4 workers + 8 queued, all waiting for a request
+        for (int i = 0; i < config.fileWorkerThreads(); i++) {
             Socket s = new Socket();
             s.connect(new InetSocketAddress("127.0.0.1", server.boundPort()), 2_000);
             held.add(s);
         }
-        // The acceptor hands sockets off in accept order, so by the time the 13th connection is accepted
-        // the first 12 occupy all 4 workers and all 8 queue slots: the 13th is rejected deterministically.
+        waitUntil(() -> server.activeWorkerCount() == config.fileWorkerThreads()
+                && server.queuedConnectionCount() == 0, "4 workers occupied");
+        for (int i = 0; i < config.fileQueueCapacity(); i++) {
+            Socket s = new Socket();
+            s.connect(new InetSocketAddress("127.0.0.1", server.boundPort()), 2_000);
+            held.add(s);
+        }
+        waitUntil(() -> server.activeWorkerCount() == config.fileWorkerThreads()
+                && server.queuedConnectionCount() == config.fileQueueCapacity(), "4 workers + 8 queued");
         FileTransferException e = assertThrows(FileTransferException.class, () -> client(b.sessionId()).list(b));
         assertTrue(e.isBusy(), e.kind() + " " + e.errorCode());
         FileTransferException up = assertThrows(FileTransferException.class,

@@ -782,6 +782,122 @@ class RoomControlServerTest {
         }
     }
 
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void unregisteredSilentAndPartialFirstFrameConnectionsExpireAndReleaseSocketAndWorker() throws Exception {
+        StudyLinkConfig config = StudyLinkConfig.srsDefaults();
+        RoomSessionRegistry registry = new RoomSessionRegistry(config);
+
+        try (RoomControlServer server = new RoomControlServer(
+                "127.0.0.1", 0, config, registry, System::nanoTime, 250L
+        )) {
+            server.start();
+
+            try (Socket silentPeer = new Socket();
+                 Socket partialPeer = new Socket()) {
+                silentPeer.connect(new InetSocketAddress("127.0.0.1", server.boundPort()), SOCKET_TIMEOUT_MS);
+                silentPeer.setSoTimeout(3_000);
+
+                partialPeer.connect(new InetSocketAddress("127.0.0.1", server.boundPort()), SOCKET_TIMEOUT_MS);
+                partialPeer.setSoTimeout(3_000);
+
+                // Partial peer trickles incomplete first-frame bytes across the window; overall deadline must still apply
+                OutputStream partialOut = partialPeer.getOutputStream();
+                partialOut.write(new byte[]{0x00, 0x00});
+                partialOut.flush();
+                Thread.sleep(60);
+                partialOut.write(new byte[]{0x00, 0x30, '{', '"', 'v'});
+                partialOut.flush();
+
+                assertClosedByPeer(silentPeer.getInputStream());
+                assertClosedByPeer(partialPeer.getInputStream());
+
+                assertTrue(
+                        server.awaitAllConnectionsReleased(3, TimeUnit.SECONDS),
+                        "Expired unregistered sockets and their worker threads must be released"
+                );
+                assertEquals(0, server.activeConnectionCount());
+                assertEquals(0, server.activeWorkerCount());
+            }
+        }
+    }
+
+    @Test
+    @Timeout(value = 10, unit = TimeUnit.SECONDS)
+    void legitimateClientCompletesHelloWithinDeadlineStaysConnectedWithPingsAndReconnects() throws Exception {
+        StudyLinkConfig config = StudyLinkConfig.srsDefaults();
+        RoomSessionRegistry registry = new RoomSessionRegistry(config);
+
+        try (RoomControlServer server = new RoomControlServer(
+                "127.0.0.1", 0, config, registry, System::nanoTime, 300L
+        )) {
+            server.start();
+
+            String firstAmalSessionId;
+            try (TestControlClient amal = TestControlClient.connect(server.boundPort());
+                 TestControlClient kasun = TestControlClient.connect(server.boundPort())) {
+                JsonObject amalHello = new JsonObject();
+                amalHello.addProperty("displayName", "Amal");
+                JsonObject amalResp = amal.request("h-amal", RoomControlServer.OP_HELLO, amalHello);
+                assertTrue(amalResp.get("ok").getAsBoolean());
+                firstAmalSessionId = amalResp.getAsJsonObject("data").get("sessionId").getAsString();
+
+                // Duplicate-name rejection followed by retry within the HELLO window still works
+                JsonObject dupHello = new JsonObject();
+                dupHello.addProperty("displayName", "amal");
+                JsonObject dupResp = kasun.request("h-dup", RoomControlServer.OP_HELLO, dupHello);
+                assertFalse(dupResp.get("ok").getAsBoolean());
+                assertEquals(
+                        RoomRegistryErrorCode.NAME_IN_USE.name(),
+                        dupResp.getAsJsonObject("error").get("code").getAsString()
+                );
+
+                JsonObject kasunHello = new JsonObject();
+                kasunHello.addProperty("displayName", "Kasun");
+                JsonObject kasunResp = kasun.request("h-kasun", RoomControlServer.OP_HELLO, kasunHello);
+                assertTrue(kasunResp.get("ok").getAsBoolean());
+
+                // Wait past the 300 ms pre-HELLO deadline: registered sessions remain alive under normal PINGs
+                Thread.sleep(420);
+
+                JsonObject ping1 = amal.request("p-1", RoomControlServer.OP_PING, new JsonObject());
+                assertTrue(ping1.get("ok").getAsBoolean());
+                assertTrue(ping1.getAsJsonObject("data").get("pong").getAsBoolean());
+
+                JsonObject joinData = new JsonObject();
+                joinData.addProperty("roomId", "netprog");
+                assertTrue(amal.request("j-1", RoomControlServer.OP_JOIN, joinData).get("ok").getAsBoolean());
+
+                JsonObject ping2 = kasun.request("p-2", RoomControlServer.OP_PING, new JsonObject());
+                assertTrue(ping2.get("ok").getAsBoolean());
+            }
+
+            assertTrue(server.awaitSessionClosed(firstAmalSessionId, 3, TimeUnit.SECONDS));
+            assertTrue(server.awaitAllConnectionsReleased(3, TimeUnit.SECONDS));
+
+            // Reconnect cleanly after closing
+            try (TestControlClient amalReconnect = TestControlClient.connect(server.boundPort())) {
+                JsonObject helloAgain = new JsonObject();
+                helloAgain.addProperty("displayName", "Amal");
+                JsonObject respAgain = amalReconnect.request("h-again", RoomControlServer.OP_HELLO, helloAgain);
+                assertTrue(respAgain.get("ok").getAsBoolean());
+                assertNotEquals(
+                        firstAmalSessionId,
+                        respAgain.getAsJsonObject("data").get("sessionId").getAsString()
+                );
+            }
+            assertTrue(server.awaitAllConnectionsReleased(3, TimeUnit.SECONDS));
+        }
+    }
+
+    private static void assertClosedByPeer(InputStream in) throws IOException {
+        try {
+            assertEquals(-1, in.read(), "Server must close expired unregistered connection");
+        } catch (IOException expectedResetOrClose) {
+            // Connection reset by peer also confirms server closed the socket
+        }
+    }
+
     private static final class TestControlClient implements AutoCloseable {
         private final Socket socket;
         private final InputStream in;
